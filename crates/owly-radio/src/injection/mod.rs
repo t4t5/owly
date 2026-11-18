@@ -353,14 +353,14 @@ impl Backend for Injection {
 async fn supervise(
     ops: Arc<dyn Ops>,
     mut hostapd: Option<Child>,
-    rejoin: Option<(String, u32, Duration)>,
+    rejoin: Option<(setup::Cell, Duration)>,
     beside: Option<Beside>,
     mut failed: watch::Receiver<Option<String>>,
     mut stopped: watch::Receiver<bool>,
     state: watch::Sender<LinkState>,
 ) -> Option<Child> {
     let mut check = tokio::time::interval(Duration::from_secs(1));
-    let mut rejoin_tick = rejoin.as_ref().map(|(_, _, every)| {
+    let mut rejoin_tick = rejoin.as_ref().map(|(_, every)| {
         let mut t = tokio::time::interval_at(tokio::time::Instant::now() + *every, *every);
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t
@@ -390,11 +390,11 @@ async fn supervise(
                     None => std::future::pending().await,
                 }
             } => {
-                let Some((cell, freq, _)) = rejoin.clone() else { continue };
+                let Some((cell, _)) = rejoin.clone() else { continue };
                 let ops = ops.clone();
                 let joined = tokio::task::spawn_blocking(move || {
-                    let _ = ops.leave_ibss(&cell);
-                    ops.join_ibss(&cell, freq)
+                    let _ = ops.leave_ibss(&cell.iface);
+                    ops.join_ibss(&cell.iface, cell.freq, cell.bssid, cell.ht40)
                 })
                 .await;
                 if let Ok(Err(e)) = joined {
