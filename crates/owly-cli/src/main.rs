@@ -27,6 +27,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+/// Prefix for CLI error lines on stderr; matched by `test_card` to surface receiver failures.
+pub(crate) const ERROR_PREFIX: &str = "owly:";
+
 #[derive(Parser)]
 #[command(name = "owly", version, about)]
 struct Cli {
@@ -103,7 +106,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("owly: {e}");
+            eprintln!("{ERROR_PREFIX} {e}");
             ExitCode::from(2)
         }
     }

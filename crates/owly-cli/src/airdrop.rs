@@ -40,6 +40,13 @@ const AIRDROP_PORT: u16 = 8770;
 /// port is the first reason a phone never lists us.
 const RECEIVE_PORT: u16 = 8771;
 
+/// Receiver announcement error prefix on stderr; matched by `test_card` to surface failures.
+pub(crate) const ANNOUNCE_ERR_PREFIX: &str = "not announcing as the radio asks:";
+/// Receiver request-withdrawn line on stderr; matched by `test_card` to surface failures.
+pub(crate) const REQUEST_WITHDRAWN_MSG: &str = "the request was withdrawn";
+/// Receiver transfer failure prefix on stderr; matched by `test_card` to surface failures.
+pub(crate) const TRANSFER_FAILED_PREFIX: &str = "transfer failed:";
+
 /// Where and as whom: the flags every AirDrop command takes.
 #[derive(clap::Args)]
 pub struct On {
@@ -129,7 +136,7 @@ pub async fn receive(bus: Option<&str>, args: ReceiveArgs) -> Result<ExitCode, S
     let announce = match Lease::find(bus, &iface.name).await {
         Ok(lease) => lease.link.announce,
         Err(e) => {
-            eprintln!("not announcing as the radio asks: {e}");
+            eprintln!("{ANNOUNCE_ERR_PREFIX} {e}");
             None
         }
     };
@@ -733,7 +740,7 @@ async fn run_receiver(
                     Err(_) => eprintln!("\ntimed out"),
                 }
             }
-            ReceiverEvent::Withdrawn { .. } => eprintln!("the request was withdrawn"),
+            ReceiverEvent::Withdrawn { .. } => eprintln!("{REQUEST_WITHDRAWN_MSG}"),
             // SEC-4: shown, never opened.
             ReceiverEvent::Urls { urls, .. } => {
                 for u in urls {
@@ -745,7 +752,7 @@ async fn run_receiver(
                     println!("{}", p.display());
                 }
             }
-            ReceiverEvent::Failed { reason, .. } => eprintln!("transfer failed: {reason}"),
+            ReceiverEvent::Failed { reason, .. } => eprintln!("{TRANSFER_FAILED_PREFIX} {reason}"),
         }
     }
 }
