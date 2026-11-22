@@ -80,7 +80,7 @@ pub fn hostapd() -> PathBuf {
 /// How the backend is set up on this machine (`/etc/owly/radio.toml`).
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// The Wi-Fi interface to use; else the first station.
+    /// The Wi-Fi interface to use; else prefers tested, non-disruptive 5 GHz cards.
     pub station: Option<String>,
     /// Run on a card the quirks table doesn't mark tested.
     pub allow_untested: bool,

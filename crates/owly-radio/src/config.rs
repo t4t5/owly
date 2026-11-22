@@ -1,7 +1,7 @@
 //! `/etc/owly/radio.toml`: how the radio is set up on this machine.
 //!
 //! ```toml
-//! station = "wlan0"        # the Wi-Fi interface to use; else the first station
+//! station = "wlan0"        # the Wi-Fi interface to use; else prefers tested, non-disruptive 5 GHz cards
 //! allow_untested = false   # run on a card the quirks table doesn't mark tested
 //! reconnect_after = true   # overrides the driver's reconnect_after_monitor
 //! country = "DE"           # exclusive modes: the regulatory domain to ask for, else the AP's

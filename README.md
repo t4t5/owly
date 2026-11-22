@@ -185,7 +185,7 @@ A USB adapter can run exclusive mode as a second card while the built-in one sta
 `/etc/owly/radio.toml`, all optional:
 
 ```toml
-station = "wlan0"        # the Wi-Fi interface to use; else the first station
+station = "wlan0"        # the Wi-Fi interface to use; else prefers tested, non-disruptive 5 GHz cards
 allow_untested = false   # run on a card the quirks table doesn't mark tested
 reconnect_after = true   # overrides the driver's reconnect_after_monitor
 country = "DE"           # exclusive modes: the regulatory domain to ask for, else the AP's
