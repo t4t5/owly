@@ -1,0 +1,614 @@
+//! Desktop notifications (`org.freedesktop.Notifications`) for `owly receive`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use futures_util::{Stream, StreamExt};
+use owly_airdrop::proto::messages::Offer;
+use zbus::zvariant::Value;
+
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[zbus::proxy(
+    interface = "org.freedesktop.Notifications",
+    default_service = "org.freedesktop.Notifications",
+    default_path = "/org/freedesktop/Notifications"
+)]
+trait Notifications {
+    fn get_capabilities(&self) -> zbus::Result<Vec<String>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: &[&str],
+        hints: HashMap<&str, Value<'_>>,
+        expire_timeout: i32,
+    ) -> zbus::Result<u32>;
+
+    fn close_notification(&self, id: u32) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn action_invoked(&self, id: u32, action_key: String) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn notification_closed(&self, id: u32, reason: u32) -> zbus::Result<()>;
+}
+
+/// A connection to the session notification daemon (`org.freedesktop.Notifications`).
+pub(crate) struct Notifier {
+    proxy: NotificationsProxy<'static>,
+    body_markup: bool,
+}
+
+/// An active Accept/Decline prompt notification awaiting user interaction.
+pub(crate) struct PendingPrompt {
+    proxy: NotificationsProxy<'static>,
+    id: u32,
+    actions: ActionInvokedStream,
+    actions_done: bool,
+    closed: NotificationClosedStream,
+    closed_done: bool,
+}
+
+impl Notifier {
+    pub(crate) async fn connect() -> Result<Self, String> {
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| format!("session D-Bus: {e}"))?;
+        let proxy = NotificationsProxy::new(&conn)
+            .await
+            .map_err(|e| format!("org.freedesktop.Notifications: {e}"))?;
+        let body_markup = proxy
+            .get_capabilities()
+            .await
+            .map(|caps| caps.iter().any(|c| c == "body-markup"))
+            .unwrap_or(false);
+        Ok(Self { proxy, body_markup })
+    }
+
+    pub(crate) async fn notify_info(&self, summary: &str, body: &str, timeout: Duration) {
+        let summary = sanitize_text(summary, 120);
+        let body = format_body(&sanitize_text(body, 300), self.body_markup);
+        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let _ = self
+            .proxy
+            .notify(
+                "owly",
+                0,
+                "network-wireless",
+                &summary,
+                &body,
+                &[],
+                HashMap::new(),
+                timeout_ms,
+            )
+            .await;
+    }
+
+    pub(crate) async fn prompt_request(
+        &self,
+        sender: &str,
+        model: &str,
+        offer: &Offer,
+        timeout: Duration,
+    ) -> Result<PendingPrompt, String> {
+        let actions = self
+            .proxy
+            .receive_action_invoked()
+            .await
+            .map_err(|e| format!("ActionInvoked stream: {e}"))?;
+        let closed = self
+            .proxy
+            .receive_notification_closed()
+            .await
+            .map_err(|e| format!("NotificationClosed stream: {e}"))?;
+        let summary = format_prompt_summary(sender);
+        let body = format_body(
+            &format_offer_summary(sender, model, offer),
+            self.body_markup,
+        );
+        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let id = self
+            .proxy
+            .notify(
+                "owly",
+                0,
+                "network-wireless",
+                &summary,
+                &body,
+                &["accept", "Accept", "decline", "Decline"],
+                HashMap::new(),
+                timeout_ms,
+            )
+            .await
+            .map_err(|e| format!("Notify: {e}"))?;
+        Ok(PendingPrompt {
+            proxy: self.proxy.clone(),
+            id,
+            actions,
+            actions_done: false,
+            closed,
+            closed_done: false,
+        })
+    }
+}
+
+impl PendingPrompt {
+    pub(crate) async fn wait(&mut self) -> Option<bool> {
+        let mut actions = (&mut self.actions)
+            .map(|sig| sig.args().ok().map(|a| (a.id, a.action_key.to_string())));
+        let mut closed = (&mut self.closed).map(|sig| sig.args().ok().map(|a| a.id));
+        wait_prompt_streams(
+            self.id,
+            &mut actions,
+            &mut self.actions_done,
+            &mut closed,
+            &mut self.closed_done,
+        )
+        .await
+    }
+
+    pub(crate) async fn close(self) {
+        let _ = self.proxy.close_notification(self.id).await;
+    }
+}
+
+fn handle_action_event(
+    id: u32,
+    ev: Option<Option<(u32, String)>>,
+    actions_done: &mut bool,
+) -> Option<bool> {
+    match ev {
+        Some(Some((sig_id, key))) if sig_id == id => parse_action_key(&key),
+        Some(_) => None,
+        None => {
+            *actions_done = true;
+            None
+        }
+    }
+}
+
+async fn wait_prompt_streams<A, C>(
+    id: u32,
+    actions: &mut A,
+    actions_done: &mut bool,
+    closed: &mut C,
+    closed_done: &mut bool,
+) -> Option<bool>
+where
+    A: Stream<Item = Option<(u32, String)>> + Unpin,
+    C: Stream<Item = Option<u32>> + Unpin,
+{
+    while !*actions_done && !*closed_done {
+        tokio::select! {
+            biased;
+            ev = actions.next() => {
+                if let Some(decision) = handle_action_event(id, ev, actions_done) {
+                    return Some(decision);
+                }
+            }
+            ev = closed.next() => match ev {
+                Some(Some(sig_id)) if sig_id == id => *closed_done = true,
+                Some(_) => {}
+                None => *closed_done = true,
+            },
+        }
+    }
+
+    // Some notification daemons emit NotificationClosed slightly ahead of
+    // ActionInvoked; drain actions briefly so an Accept/Decline click isn't lost,
+    // while returning None on plain expiry/dismissal so ASK-2's 15 s deadline stays intact.
+    if *closed_done && !*actions_done {
+        let deadline = tokio::time::Instant::now() + CLOSE_DRAIN_TIMEOUT;
+        while !*actions_done {
+            let Ok(ev) = tokio::time::timeout_at(deadline, actions.next()).await else {
+                break;
+            };
+            if let Some(decision) = handle_action_event(id, ev, actions_done) {
+                return Some(decision);
+            }
+        }
+    }
+
+    None
+}
+
+/// SEC-4: strips control characters and caps length before handing untrusted
+/// sender metadata to the desktop notification daemon.
+pub(crate) fn sanitize_text(input: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(input.len().min(max_chars));
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let normalized = if ch.is_control() { ' ' } else { ch };
+        if normalized.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(normalized);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut truncated: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
+}
+
+/// Daemons with `body-markup` parse XML-like markup in notification bodies.
+/// Escape remotely supplied text when `body-markup` is supported so a sender
+/// cannot inject links, images, or misleading formatting.
+fn escape_markup(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\'' => escaped.push_str("&apos;"),
+            '"' => escaped.push_str("&quot;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Per the freedesktop Notifications spec, notification summaries are always
+/// plain text, so sender metadata is sanitized without XML escaping.
+fn format_prompt_summary(sender: &str) -> String {
+    format!("AirDrop from {}", sanitize_text(sender, 64))
+}
+
+/// Formats a notification body according to whether the daemon advertises the
+/// `body-markup` capability.
+fn format_body(text: &str, body_markup: bool) -> String {
+    if body_markup {
+        escape_markup(text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn format_offer_summary(sender: &str, model: &str, offer: &Offer) -> String {
+    let model = sanitize_text(model, 48);
+    let from = if model.is_empty() {
+        sanitize_text(sender, 48)
+    } else {
+        format!("{} ({model})", sanitize_text(sender, 48))
+    };
+    let what = match offer {
+        Offer::Files(files) => match files.as_slice() {
+            [] => "no files".to_string(),
+            [only] => match only.size {
+                Some(bytes) => format!("{} ({bytes} bytes)", sanitize_text(&only.name, 80)),
+                None => sanitize_text(&only.name, 80),
+            },
+            many => format!(
+                "{} files (first: {})",
+                many.len(),
+                sanitize_text(&many[0].name, 60)
+            ),
+        },
+        Offer::Urls(urls) => match urls.as_slice() {
+            [] => "link".to_string(),
+            [only] => format!("link: {}", sanitize_text(only, 120)),
+            many => format!(
+                "{} links (first: {})",
+                many.len(),
+                sanitize_text(&many[0], 80)
+            ),
+        },
+    };
+    sanitize_text(&format!("{from}: {what}"), 240)
+}
+
+pub(crate) fn format_received_summary(paths: &[PathBuf]) -> String {
+    match paths {
+        [] => "AirDrop received".to_string(),
+        [only] => {
+            let name = only
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map_or_else(|| only.display().to_string(), str::to_string);
+            let name = sanitize_text(&name, 80);
+            match std::fs::metadata(only) {
+                Ok(m) if m.is_file() => format!("Saved {name} ({} bytes)", m.len()),
+                _ => format!("Saved {name}"),
+            }
+        }
+        many => format!("Saved {} files", many.len()),
+    }
+}
+
+fn parse_action_key(key: &str) -> Option<bool> {
+    match key {
+        "accept" => Some(true),
+        "decline" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use owly_airdrop::proto::messages::AskFile;
+
+    use super::*;
+
+    #[test]
+    fn sanitize_text_strips_controls_and_truncates() {
+        assert_eq!(sanitize_text("  hi\x1b[31m\nthere\t ", 40), "hi [31m there");
+        assert_eq!(sanitize_text("abcdef", 4), "abc…");
+        assert_eq!(sanitize_text("abcd", 4), "abcd");
+    }
+
+    #[test]
+    fn escape_markup_renders_sender_input_as_text() {
+        assert_eq!(
+            escape_markup(r#"<a href="https://evil.example">photo & link</a>"#),
+            "&lt;a href=&quot;https://evil.example&quot;&gt;photo &amp; link&lt;/a&gt;"
+        );
+    }
+
+    #[test]
+    fn format_offer_summary_handles_files_and_urls() {
+        let single = Offer::Files(vec![AskFile {
+            name: "photo.jpg".into(),
+            file_type: "public.jpeg".into(),
+            size: Some(1234),
+            bom_path: "./photo.jpg".into(),
+            is_directory: false,
+        }]);
+        assert_eq!(
+            format_offer_summary("iPhone", "iPhone16,2", &single),
+            "iPhone (iPhone16,2): photo.jpg (1234 bytes)"
+        );
+
+        let multi = Offer::Files(vec![
+            AskFile {
+                name: "one\x07.png".into(),
+                file_type: "public.png".into(),
+                size: None,
+                bom_path: "./one.png".into(),
+                is_directory: false,
+            },
+            AskFile {
+                name: "two.png".into(),
+                file_type: "public.png".into(),
+                size: None,
+                bom_path: "./two.png".into(),
+                is_directory: false,
+            },
+        ]);
+        assert_eq!(
+            format_offer_summary("iPad", "", &multi),
+            "iPad: 2 files (first: one .png)"
+        );
+
+        let urls = Offer::Urls(vec!["https://example.com/\x1b".into()]);
+        assert_eq!(
+            format_offer_summary("Mac", "Mac15,9", &urls),
+            "Mac (Mac15,9): link: https://example.com/"
+        );
+    }
+
+    #[test]
+    fn format_received_summary_reports_single_and_multiple_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("IMG_0001.jpg");
+        std::fs::write(&file, b"hello world").unwrap();
+        assert_eq!(
+            format_received_summary(std::slice::from_ref(&file)),
+            "Saved IMG_0001.jpg (11 bytes)"
+        );
+        assert_eq!(
+            format_received_summary(&[file, dir.path().join("two.jpg")]),
+            "Saved 2 files"
+        );
+        assert_eq!(format_received_summary(&[]), "AirDrop received");
+    }
+
+    #[test]
+    fn parse_action_key_matches_accept_and_decline() {
+        assert_eq!(parse_action_key("accept"), Some(true));
+        assert_eq!(parse_action_key("decline"), Some(false));
+        assert_eq!(parse_action_key("default"), None);
+    }
+
+    #[test]
+    fn prompt_summary_is_plain_text_not_markup_escaped() {
+        let summary = format_prompt_summary("Alice's & Bob's <iPhone>\x1b");
+        assert_eq!(summary, "AirDrop from Alice's & Bob's <iPhone>");
+        assert!(!summary.contains("&amp;"));
+        assert!(!summary.contains("&apos;"));
+    }
+
+    #[test]
+    fn format_body_respects_body_markup_capability() {
+        let text = r#"Alice's & Bob's <a href="https://evil.example">link</a>"#;
+        assert_eq!(format_body(text, false), text);
+        assert_eq!(
+            format_body(text, true),
+            "Alice&apos;s &amp; Bob&apos;s &lt;a href=&quot;https://evil.example&quot;&gt;link&lt;/a&gt;"
+        );
+    }
+
+    struct VecStream<T> {
+        items: std::collections::VecDeque<T>,
+        keep_open: bool,
+    }
+
+    impl<T> VecStream<T> {
+        fn open(items: impl IntoIterator<Item = T>) -> Self {
+            Self {
+                items: items.into_iter().collect(),
+                keep_open: true,
+            }
+        }
+
+        fn ended(items: impl IntoIterator<Item = T>) -> Self {
+            Self {
+                items: items.into_iter().collect(),
+                keep_open: false,
+            }
+        }
+    }
+
+    impl<T: Unpin> Stream for VecStream<T> {
+        type Item = T;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            match self.items.pop_front() {
+                Some(item) => std::task::Poll::Ready(Some(item)),
+                None if self.keep_open => std::task::Poll::Pending,
+                None => std::task::Poll::Ready(None),
+            }
+        }
+    }
+
+    struct MpscStream<T>(tokio::sync::mpsc::UnboundedReceiver<T>);
+
+    impl<T> Stream for MpscStream<T> {
+        type Item = T;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_prompt_streams_returns_none_on_close_without_action() {
+        let mut actions = VecStream::open(Vec::<Option<(u32, String)>>::new());
+        let mut closed = VecStream::open([Some(42)]);
+        let (mut actions_done, mut closed_done) = (false, false);
+        assert_eq!(
+            wait_prompt_streams(
+                42,
+                &mut actions,
+                &mut actions_done,
+                &mut closed,
+                &mut closed_done,
+            )
+            .await,
+            None
+        );
+        assert!(closed_done);
+        assert!(!actions_done);
+
+        let mut ended_actions = VecStream::ended(Vec::<Option<(u32, String)>>::new());
+        let mut closed = VecStream::open([Some(42)]);
+        let (mut actions_done, mut closed_done) = (false, false);
+        assert_eq!(
+            wait_prompt_streams(
+                42,
+                &mut ended_actions,
+                &mut actions_done,
+                &mut closed,
+                &mut closed_done,
+            )
+            .await,
+            None
+        );
+        assert!(actions_done);
+    }
+
+    #[tokio::test]
+    async fn wait_prompt_streams_returns_accept_when_action_follows_close() {
+        let mut actions = VecStream::open([Some((42, "accept".to_string()))]);
+        let mut closed = VecStream::open([Some(42)]);
+        let (mut actions_done, mut closed_done) = (false, false);
+        assert_eq!(
+            wait_prompt_streams(
+                42,
+                &mut actions,
+                &mut actions_done,
+                &mut closed,
+                &mut closed_done,
+            )
+            .await,
+            Some(true)
+        );
+        assert!(!closed_done);
+
+        // NotificationClosed arrives before ActionInvoked("accept") within the 200 ms drain window.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut delayed_actions = MpscStream(rx);
+        let mut closed = VecStream::open([Some(42)]);
+        let (mut actions_done, mut closed_done) = (false, false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = tx.send(Some((42, "accept".to_string())));
+        });
+        assert_eq!(
+            wait_prompt_streams(
+                42,
+                &mut delayed_actions,
+                &mut actions_done,
+                &mut closed,
+                &mut closed_done,
+            )
+            .await,
+            Some(true)
+        );
+        assert!(closed_done);
+    }
+
+    #[tokio::test]
+    async fn wait_prompt_streams_returns_false_on_explicit_decline() {
+        let mut actions = VecStream::open([Some((42, "decline".to_string()))]);
+        let mut closed = VecStream::open(Vec::<Option<u32>>::new());
+        let (mut actions_done, mut closed_done) = (false, false);
+        assert_eq!(
+            wait_prompt_streams(
+                42,
+                &mut actions,
+                &mut actions_done,
+                &mut closed,
+                &mut closed_done,
+            )
+            .await,
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_prompt_streams_ignores_other_ids_and_unknown_actions() {
+        let mut actions = VecStream::open([
+            Some((99, "accept".to_string())),
+            Some((42, "default".to_string())),
+        ]);
+        let mut closed = VecStream::open([Some(99), Some(42)]);
+        let (mut actions_done, mut closed_done) = (false, false);
+        assert_eq!(
+            wait_prompt_streams(
+                42,
+                &mut actions,
+                &mut actions_done,
+                &mut closed,
+                &mut closed_done,
+            )
+            .await,
+            None
+        );
+        assert!(closed_done);
+    }
+}
