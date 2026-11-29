@@ -22,7 +22,7 @@ The other crates in this workspace target a real host network stack on Linux:
 | **4.5 (mDNS)** | `owly_airdrop::proto::mdns` | Responds & browses `_airdrop._tcp` over `smoltcp` UDP `:5353` (`ff02::fb`) |
 | **5 (TLS 1.2 / 1.3)** | `rustls` (`ring`) + `owly_airdrop::driver::tls` | Sans-IO TLS pump inside `smoltcp` TCP sockets |
 | **6–7 (HTTP / bplist / CPIO)** | `owly_airdrop::proto::{receiver,sender}` | `/Discover`, interactive `/Ask` (`accept_ask`/`decline_ask`), URL shares, in-memory Gzip & DVZip uploads |
-| **Transports & Framing** | `air::SimAirHub`, `air::udp::UdpRadiotapAir`, `usb_radio` | Deterministic multi-node RF sim with channel isolation, packet loss & Radiotap PCAP capture; cross-host UDP radiotap bridge; clean-room `MT7612U`/`AR9271` USB bulk/control framing + optional `nusb` transport |
+| **Transports & Framing** | `air::SimAirHub`, `air::udp::UdpRadiotapAir`, `usb_radio`, `mt7612u_hw` | Deterministic multi-node RF sim with channel isolation, packet loss & Radiotap PCAP capture; cross-host UDP radiotap bridge; clean-room `MT7612U`/`AR9271` USB bulk/control framing + optional `nusb` transport; experimental `MT7612U` active-monitor USB driver (`mt7612u_hw::Mt7612uRadio`) |
 
 ## Demonstrative example
 
@@ -37,7 +37,7 @@ cargo run -p owly-userspace --example showcase -- --pcap /tmp/owly-showcase.pcap
 ## Other examples & tests
 
 ```sh
-# Run the full test suite (7-layer sim, OWL vectors & fuzzing, UDP bridge, USB framing)
+# Run the full test suite (7-layer sim, UDP bridge, USB framing & AirDrop)
 cargo test -p owly-userspace --all-features
 
 # Minimal 2-node virtual AirDrop transfer
@@ -49,6 +49,12 @@ cargo run -p owly-userspace --example udp_bridge -- --role rx --bind 0.0.0.0:177
 # Userspace USB Wi-Fi dongle discovery & MT7612U firmware parser check (requires `usb` feature)
 cargo run -p owly-userspace --features usb --example usb_probe
 cargo run -p owly-userspace --features usb --example usb_probe -- --fw-check <mt7662u_rom_patch.bin> <mt7662u.bin>
+
+# Experimental live 7-layer AirDrop over an MT7612U USB dongle (requires `usb` and `ring` features)
+cargo run -p owly-userspace --features usb --example live_usb_airdrop -- --fw-dir <dir> --mode observe
+
+# Experimental Windows Wintun virtual `awdl0` <-> MT7612U USB bridge (Windows-only, requires `usb` and `udp` features + `wintun.dll`)
+cargo run -p owly-userspace --no-default-features --features usb,udp --example wintun_awdl -- --wintun-dll <path\to\wintun.dll> --fw-dir <dir>
 ```
 
 The default `ring` feature installs rustls's process-wide `ring` provider. With
@@ -59,8 +65,10 @@ application-appropriate limit.
 
 ## MT7612U (`0e8d:7612`) userspace USB notes
 
-- `usb_radio` implements clean-room IEEE 802.11 bulk URB TXWI/RXWI framing (`Mt7612uCodec`, `Ar9271Codec`), chipset-aware endpoint selection (`select_endpoints` skipping MT7612U's `0x08` inband command pipe to select `0x04`/`0x84` data + `0x08`/`0x85` MCU pipes), `Mt7612uRomPatch`/`Mt7612uFirmware` image parsers, MCU command & FCE DMA upload builders, and `nusb_transport::load_mt7612u_firmware`.
-- `load_mt7612u_firmware` performs the firmware image transfer only; full hardware bring-up still needs chipset reset, patch-enable, firmware-start, EEPROM, calibration, and MCU channel sequences.
+- `usb_radio` implements clean-room IEEE 802.11 bulk URB TXWI/RXWI framing (`Mt7612uCodec`, `Ar9271Codec`), chipset-aware endpoint selection (`select_endpoints` skipping MT7612U's `0x08` inband command pipe to select `0x04`/`0x84` data + `0x08`/`0x85` MCU pipes), `Mt7612uRomPatch`/`Mt7612uFirmware` image parsers, MCU command & FCE DMA upload builders, and `nusb_transport::UsbRadioHandle::load_mt7612u_firmware` (low-level firmware image transfer only).
+- `src/mt7612u_hw.rs` (`mt7612u_hw::Mt7612uRadio`, enabled with `usb` on Linux, Android, macOS, and Windows) implements an experimental clean-room safe-Rust MT7612U USB driver via `nusb`: chip power-on, eFuse/EEPROM read, ROM patch and firmware load, MAC/BBP init, calibration (RF/IQ/LC/RXDCOC/TXLOFT), channel tuning, and active-monitor bulk TX/RX (`EP 0x04`/`0x84`). It is experimental and not yet backed by an `owly test-card` report.
+- `examples/live_usb_airdrop.rs` drives `UserspaceNode` over `Mt7612uRadio` (`--mode observe|receive|send`, reading `mt7662_rom_patch.bin` and `mt7662.bin` from `--fw-dir`).
+- `examples/wintun_awdl.rs` is a Windows-only bridge between a Wintun virtual `awdl0` interface (`wintun.dll`, loaded via `#[allow(unsafe_code)]` in that example) and `owly_awdl::Node` + `Mt7612uRadio` in active-monitor mode. It invokes `netsh` and `powershell.exe` to configure the Wintun interface's MTU (`1450`) and EUI-64 link-local IPv6 address (`fe80::/64`) and prune auto-generated non-EUI-64 link-local addresses.
 - `nusb` enumeration and transport are available on Linux, macOS, and Windows. On Android, `discover_dongles` returns `Unsupported` because `nusb` does not enumerate `/dev/bus/usb`, while `usb_radio::nusb_transport::UsbRadioHandle::open_from_fd` accepts an already-authorized file descriptor (for example from Android `UsbDeviceConnection.getFileDescriptor()` over USB OTG).
 - On Linux xHCI USB 3.0 hosts where `mt76x2u` stalls with `MAC RX failed to stop`, prefer a USB 2.0 High-Speed port or set `options mt76_usb disable_usb_sg=1`.
 
