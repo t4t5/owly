@@ -1,12 +1,16 @@
-//! Each mode's setup and teardown on `mac80211_hwsim`, and two simulated
-//! radios hearing each other: syncing over the air and passing IPv6 (pings
-//! between their `awdl0`s). Three radios,
+//! Each mode's setup and teardown on `mac80211_hwsim`, simulated radios
+//! hearing each other (syncing over the air and passing IPv6 pings between
+//! their `awdl0`s), a full end-to-end AirDrop transfer, three-radio mesh
+//! convergence, `ff02::1%awdl0` multicast (native and with `unicast_groups`),
+//! and an opt-in stability soak (`OWLY_HWSIM_SOAK_SECS`). Three radios,
 //! each in a network namespace of its own so nothing touches the host's
 //! Wi-Fi, routes or NetworkManager:
 //!
-//! - `owlyhwsim-ap`: an AP on channel 6 (hostapd), for shared mode.
+//! - `owlyhwsim-ap`: an AP on channel 6 (`hostapd`) for shared mode, then
+//!   torn down so it can join as the third node in the `triple` mesh test.
 //! - `owlyhwsim-sta`: the station, `owlysta0`, which runs each mode in turn.
-//! - `owlyhwsim-peer`: `owlypeer0`, a second node for the pair test.
+//! - `owlyhwsim-peer`: `owlypeer0`, a second node for pair, AirDrop, mesh,
+//!   multicast, and soak tests.
 //!
 //! The interfaces are renamed so that `nmcli`, which talks to the host's
 //! NetworkManager whatever the namespace, can't name a real one.
@@ -52,6 +56,14 @@ const AIRDROP_INSTANCE: &str = "a1b2c3d4e5f6";
 const AIRDROP_RECEIVER_NAME: &str = "Hwsim Receiver";
 const AIRDROP_PAYLOAD: &[u8] = b"hello over simulated AWDL\n";
 const SOAK_SECS_ENV: &str = "OWLY_HWSIM_SOAK_SECS";
+
+fn parse_soak_secs(val: Option<&str>) -> Option<u64> {
+    val.and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0)
+}
+
+fn soak_secs() -> Option<u64> {
+    parse_soak_secs(std::env::var(SOAK_SECS_ENV).ok().as_deref())
+}
 
 fn sh(script: &str) -> bool {
     Command::new("sh")
@@ -103,6 +115,7 @@ fn modes_on_hwsim() {
     );
     let ok = sh(&setup);
     let mut results = Vec::new();
+    let mut teardown_err: Option<&str> = None;
     if ok {
         if hostapd {
             let ap = sh(&format!(
@@ -119,11 +132,31 @@ fn modes_on_hwsim() {
         if hostapd {
             results.push(("shared", run_in(STA_NS, "shared")));
             // Tear down the AP so AP_NS can join multi-radio AWDL tests later.
-            let _ = sh(&format!(
-                "kill $(cat {d}/hostapd.pid 2>/dev/null) 2>/dev/null || true
-                 sleep 0.3
-                 ip netns exec {AP_NS} sh -ec 'ip addr flush dev {AP} || true; ip link set {AP} down || true; iw dev {AP} set type managed || true'"
+            let ap_teardown_ok = sh(&format!(
+                r#"if [ -f {d}/hostapd.pid ]; then
+                    pid=$(cat {d}/hostapd.pid 2>/dev/null || true)
+                    if [ -n "$pid" ]; then
+                        kill "$pid" 2>/dev/null || true
+                        i=0
+                        while [ "$i" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+                            sleep 0.1
+                            i=$((i + 1))
+                        done
+                        if kill -0 "$pid" 2>/dev/null; then
+                            kill -9 "$pid" 2>/dev/null || true
+                            i=0
+                            while [ "$i" -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
+                                sleep 0.1
+                                i=$((i + 1))
+                            done
+                        fi
+                    fi
+                fi
+                ip netns exec {AP_NS} sh -ec 'ip addr flush dev {AP} || true; ip link set {AP} down; iw dev {AP} set type managed'"#
             ));
+            if !ap_teardown_ok {
+                teardown_err = Some("AP teardown failed: could not return owlyap9 to managed mode");
+            }
         }
         results.push(("exclusive", run_in(STA_NS, "exclusive")));
         results.push(("active-monitor", run_in(STA_NS, "active-monitor")));
@@ -142,26 +175,26 @@ fn modes_on_hwsim() {
         results.push(("airdrop, sender", wait(tx)));
         results.push(("airdrop, receiver", wait(rx)));
         // Three-radio multi-peer AWDL convergence.
-        let n1 = spawn_in(STA_NS, "triple");
-        let n2 = spawn_in(PEER_NS, "triple");
-        let n3 = spawn_in(AP_NS, "triple");
-        results.push(("triple, station", wait(n1)));
-        results.push(("triple, peer", wait(n2)));
-        results.push(("triple, third", wait(n3)));
+        if teardown_err.is_none() {
+            let n1 = spawn_in(STA_NS, "triple");
+            let n2 = spawn_in(PEER_NS, "triple");
+            let n3 = spawn_in(AP_NS, "triple");
+            results.push(("triple, station", wait(n1)));
+            results.push(("triple, peer", wait(n2)));
+            results.push(("triple, third", wait(n3)));
+        }
         // IPv6 all-nodes multicast (ff02::1%awdl0), native multicast and unicast_groups workaround.
         let a = spawn_in(STA_NS, "multicast");
         let b = spawn_in(PEER_NS, "multicast");
         results.push(("multicast, station", wait(a)));
         results.push(("multicast, peer", wait(b)));
+        // A `unicast_groups` node suppresses group-addressed frames until a peer
+        // announces itself, so the peer runs normal broadcast/multicast like an Apple device.
         let a = spawn_in(STA_NS, "multicast-unicast-groups");
-        let b = spawn_in(PEER_NS, "multicast-unicast-groups");
+        let b = spawn_in(PEER_NS, "multicast");
         results.push(("multicast-unicast-groups, station", wait(a)));
         results.push(("multicast-unicast-groups, peer", wait(b)));
-        if std::env::var(SOAK_SECS_ENV)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|s| s > 0)
-        {
+        if soak_secs().is_some() {
             let a = spawn_in(STA_NS, "soak");
             let b = spawn_in(PEER_NS, "soak");
             results.push(("soak, station", wait(a)));
@@ -180,7 +213,15 @@ fn modes_on_hwsim() {
         .filter(|(_, (s, _))| !s.success())
         .map(|(n, (_, why))| format!("{n}:{why}"))
         .collect();
-    assert!(failed.is_empty(), "failed on hwsim:\n{}", failed.join("\n"));
+    assert!(
+        failed.is_empty(),
+        "failed on hwsim:\n{}{}",
+        failed.join("\n"),
+        teardown_err.map_or(String::new(), |e| format!("\n{e}"))
+    );
+    if let Some(err) = teardown_err {
+        panic!("{err}");
+    }
 }
 
 /// A scenario running in a namespace. Its stderr is passed on as it comes,
@@ -625,10 +666,9 @@ fn triple(sta: &str, run: &Path, rt: &tokio::runtime::Runtime) {
 
 /// Opt-in sustained stability soak (`OWLY_HWSIM_SOAK_SECS`): verifies link and peer retention.
 fn soak(sta: &str, run: &Path, rt: &tokio::runtime::Runtime) {
-    let secs = std::env::var(SOAK_SECS_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(60);
+    let Some(secs) = soak_secs() else {
+        panic!("{SOAK_SECS_ENV} must be a positive integer");
+    };
     let mut backend = Injection::new(Arc::new(System), settings(sta, "exclusive", run));
     rt.block_on(async {
         let link = backend.up().await.unwrap();
@@ -724,4 +764,14 @@ fn multicast(sta: &str, unicast_groups: bool, run: &Path, rt: &tokio::runtime::R
             Err(msg) => panic!("{msg}"),
         }
     });
+}
+
+#[test]
+fn parses_soak_secs_env() {
+    assert_eq!(parse_soak_secs(None), None);
+    assert_eq!(parse_soak_secs(Some("")), None);
+    assert_eq!(parse_soak_secs(Some("0")), None);
+    assert_eq!(parse_soak_secs(Some("-5")), None);
+    assert_eq!(parse_soak_secs(Some("abc")), None);
+    assert_eq!(parse_soak_secs(Some("45")), Some(45));
 }
