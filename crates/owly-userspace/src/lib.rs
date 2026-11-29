@@ -8,7 +8,10 @@
 //! - Layer 5: [`tls::UserspaceTls`] driving `rustls` cleanly inside `smoltcp` TCP sockets
 //! - Layers 6–7: [`owly_airdrop::proto::receiver`] & [`owly_airdrop::proto::sender`] + in-memory CPIO/Gzip/DVZip
 //! - Pluggable radios ([`air`]): deterministic [`air::SimAirHub`] with Radiotap PCAP capture,
-//!   [`air::udp::UdpRadiotapAir`] (`udp` feature), and [`air::usb`] dongle discovery via `nusb` (`usb` feature).
+//!   `air::udp::UdpRadiotapAir` (`udp` feature), [`usb_radio`] wire framing + `nusb_transport`
+//!   and `air::usb` dongle discovery (`usb` feature), and the experimental
+//!   `mt7612u_hw::Mt7612uRadio` active-monitor USB driver (`usb` feature on Linux, Android, macOS,
+//!   and Windows).
 
 #[cfg(feature = "ring")]
 use std::sync::Once;

@@ -1342,7 +1342,8 @@ pub mod nusb_transport {
         ///
         /// This performs the image transfer only. A complete userspace
         /// driver must also perform the chipset's reset, patch-enable,
-        /// firmware-start, EEPROM, calibration, and MCU channel sequences.
+        /// firmware-start, EEPROM, calibration, and MCU channel sequences
+        /// (see `crate::mt7612u_hw::Mt7612uRadio`).
         pub fn load_mt7612u_firmware(
             &self,
             patch: &super::Mt7612uRomPatch,
