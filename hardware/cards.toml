@@ -100,6 +100,11 @@ status = "✅ Exclusive"
 tested_on = []
 
 [[card]]
+name = "Qualcomm Atheros AR9271 (USB)"
+driver = "ath9k_htc"
+ids = ["0cf3:9271"]
+
+[[card]]
 name = "Qualcomm Atheros AR9287"
 driver = "ath9k"
 ids = ["168c:002e"]

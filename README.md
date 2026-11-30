@@ -122,6 +122,7 @@ Make sure you set your phone's Airdrop setting to "Everyone for 10 minutes".
 | Realtek RTL8188FTV (USB) | `rtl8xxxu` | ✅ Exclusive (opt-in) | • INTEL H81, `0bda:f179`, Linux Mint 22.3 (kernel 6.14.0): partly<br>• LENOVO ThinkPad T495, `0bda:f179`, Fedora Linux 44 (kernel 6.19.10) |
 | Realtek RTL8852BU (USB) | `rtw89_8852bu` | ✅ Exclusive (opt-in), as a second card | USB adapter, `35bc:0108`, NixOS 26.05 (kernel 7.2.9) |
 | Realtek RTL8812BU (USB) | `rtw88_8822bu` | ✅ Exclusive | • ASUSTeK COMPUTER INC. ASUS Vivobook 14 X1404VAPBF_X1404VA, `2357:0138`, openSUSE Tumbleweed (kernel 7.3.0), shared: partly<br>• ASUSTeK COMPUTER INC. ASUS Vivobook 14 X1404VAPBF_X1404VA, `2357:0138`, openSUSE Tumbleweed (kernel 7.3.0), exclusive |
+| Qualcomm Atheros AR9271 (USB) | `ath9k_htc` | ✅ Shared (opt-in) | Micro-Star International Co., Ltd. MS-7C56, `0cf3:9271`, Fedora Linux 45 (kernel 7.3.3) |
 | Qualcomm Atheros AR9287 | `ath9k` | ✅ Shared | Acer Aspire 4750, `168c:002e`, Ubuntu 24.04.5 LTS (kernel 7.0.0) |
 | Intel 9260 | `iwlwifi` | ✅ Exclusive | `8086:2526`, Debian 13 (kernel 7.2.12) |
 | Intel 9560 | `iwlwifi` | ✅ Exclusive | Lenovo 81SY, `8086:a370`, Omarchy 4.0.0 (kernel 7.2.8) |
