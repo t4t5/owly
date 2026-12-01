@@ -1,0 +1,79 @@
+{
+  "owly": "0.4.3",
+  "time": 1796082129,
+  "kernel": "7.3.3-300.fc45.x86_64",
+  "os": "Fedora Linux 45 (Workstation Edition)",
+  "machine": "Micro-Star International Co., Ltd. MS-7C56",
+  "driver": "ath9k_htc",
+  "device": "0cf3:9271",
+  "status": "untested",
+  "mode": "shared",
+  "channel": 6,
+  "transfers": "owly",
+  "steps": [
+    {
+      "step": "probe",
+      "result": "pass",
+      "detail": "ready"
+    },
+    {
+      "step": "NetworkManager",
+      "result": "pass",
+      "detail": "leaves Owly's interfaces alone"
+    },
+    {
+      "step": "baseline",
+      "result": "pass",
+      "detail": "10/10 replies"
+    },
+    {
+      "step": "start",
+      "result": "pass",
+      "ms": 66
+    },
+    {
+      "step": "phone heard",
+      "result": "pass"
+    },
+    {
+      "step": "shown on the phone",
+      "result": "pass"
+    },
+    {
+      "step": "phone -> computer",
+      "result": "pass"
+    },
+    {
+      "step": "computer -> phone",
+      "result": "pass",
+      "ms": 11417
+    },
+    {
+      "step": "stop",
+      "result": "pass",
+      "ms": 2141
+    },
+    {
+      "step": "Wi-Fi after teardown",
+      "result": "pass",
+      "detail": "54/60 replies, longest gap 3 s"
+    }
+  ],
+  "wifi": {
+    "baseline": {
+      "sent": 10,
+      "received": 10,
+      "longest_gap_s": 0
+    },
+    "window": {
+      "sent": 123,
+      "received": 114,
+      "longest_gap_s": 5
+    },
+    "after": {
+      "sent": 60,
+      "received": 54,
+      "longest_gap_s": 3
+    }
+  }
+}
