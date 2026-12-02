@@ -2,6 +2,7 @@
 //! recorded in the journal before it's made. A setup that fails undoes
 //! itself from the journal.
 
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -19,6 +20,9 @@ use crate::probe::{self, Station, social_channel};
 use crate::quirks::Mode;
 use crate::rundir::Process;
 use crate::sys::Ops;
+
+/// How long the active monitor has to take a channel while it's busy.
+const BUSY_WAIT: Duration = Duration::from_millis(500);
 
 /// What a setup leaves for AWDL.
 pub(crate) struct Prepared {
@@ -557,9 +561,32 @@ impl Setup<'_> {
             .map_err(|e| Error::no_radio(format!("Couldn't make {name} a monitor: {e}")))?;
         self.monitor(Kind::Monitor { active: true }, mac)?;
         for &f in freqs {
-            let _ = ops.set_freq(&name, f);
-            match ops.set_freq(MONITOR, f) {
-                Ok(()) => return Ok(f),
+            // wpa_supplicant lets go of the station a moment after
+            // NetworkManager does, and makes it a station again as it goes.
+            // If that happens after the station became a monitor, cfg80211
+            // won't tune the monitor (EBUSY) until the station is a monitor
+            // again.
+            let mut tries = 0;
+            let mut tuned = Ok(());
+            self.wait(BUSY_WAIT, || {
+                tries += 1;
+                if let Some(t) = ops.iface_type(&name).filter(|t| t != "monitor") {
+                    tracing::info!("{name} is {t} again; making it a monitor");
+                    let _ = ops.set_up(&name, false);
+                    let _ = ops.set_kind(&name, Kind::Monitor { active: false });
+                    let _ = ops.set_up(&name, true);
+                }
+                let _ = ops.set_freq(&name, f);
+                tuned = ops.set_freq(MONITOR, f);
+                !matches!(&tuned, Err(e) if e.kind() == io::ErrorKind::ResourceBusy)
+            });
+            match tuned {
+                Ok(()) => {
+                    if tries > 1 {
+                        tracing::info!("the active monitor tuned to {f} MHz after {tries} tries");
+                    }
+                    return Ok(f);
+                }
                 Err(e) => tracing::info!("the active monitor can't tune to {f} MHz: {e}"),
             }
         }

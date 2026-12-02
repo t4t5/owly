@@ -52,6 +52,9 @@ struct FakeOps {
     /// The card refuses an ad-hoc interface beside its station.
     ibss_refused: bool,
     fail_monitor: bool,
+    /// wpa_supplicant lets go late: the station is a station again once
+    /// the monitor is added.
+    late_supplicant: bool,
     /// UFW is on.
     ufw: bool,
     /// The station's gateway answers a ping, while it's associated.
@@ -116,6 +119,7 @@ impl FakeOps {
             ibss_starts: vec![2437, 5220, 5745],
             ibss_refused: false,
             fail_monitor: false,
+            late_supplicant: false,
             ufw: false,
             gateway: Mutex::new(true),
             autoconnect: true,
@@ -246,6 +250,9 @@ impl Ops for FakeOps {
                 freq: None,
             },
         );
+        if name == MONITOR && self.late_supplicant {
+            self.ifaces.lock().unwrap().get_mut(STATION).unwrap().kind = "managed".into();
+        }
         Ok(())
     }
     fn del_iface(&self, name: &str) -> io::Result<()> {
@@ -285,6 +292,10 @@ impl Ops for FakeOps {
     fn set_freq(&self, iface: &str, freq: u32) -> io::Result<()> {
         self.call(format!("freq {iface} {freq}"));
         let mut ifaces = self.ifaces.lock().unwrap();
+        // cfg80211 tunes a monitor only while every running interface is one.
+        if iface == MONITOR && ifaces.values().any(|i| !i.kind.contains("monitor")) {
+            return Err(io::Error::from_raw_os_error(16)); // EBUSY
+        }
         let i = ifaces
             .get_mut(iface)
             .ok_or_else(|| io::Error::other("ENODEV"))?;
@@ -1048,6 +1059,35 @@ async fn active_monitor_mode() {
     let awdl = fx.awdl();
     assert!(!awdl.accept_addba);
     assert_eq!(awdl.rate, TxRate::parse("mcs7").unwrap());
+    backend.down().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_active_monitor_outlasts_a_late_supplicant() {
+    // wpa_supplicant made the station a station again after it became a
+    // monitor: it's made a monitor again, and 149 is still the channel.
+    let fx = Fx::with(|o| {
+        mt7612u(o);
+        o.late_supplicant = true;
+    });
+    let mut backend = fx.backend();
+    backend.up().await.unwrap();
+    assert_eq!(fx.awdl().radio.channel.0, 149);
+    let calls = fx.ops.calls();
+    let up = calls
+        .iter()
+        .position(|c| *c == format!("up {MONITOR}"))
+        .unwrap();
+    assert_eq!(
+        calls[up + 1..up + 6],
+        [
+            format!("down {STATION}"),
+            format!("type {STATION} monitor"),
+            format!("up {STATION}"),
+            format!("freq {STATION} 5745"),
+            format!("freq {MONITOR} 5745"),
+        ]
+    );
     backend.down().await.unwrap();
 }
 
