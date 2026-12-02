@@ -183,6 +183,7 @@ fn uploads_complete_however_the_body_arrives() {
             let mut conn = Connection::new(Arc::new(Config::new("Test")));
             let mut sent = Vec::new();
             let mut complete = false;
+            let mut closed = false;
             for piece in request.chunks(size) {
                 conn.receive(piece);
                 while let Some(event) = conn.poll() {
@@ -195,6 +196,7 @@ fn uploads_complete_however_the_body_arrives() {
                         Rx::Transmit(bytes) => sent.push(
                             String::from_utf8_lossy(&bytes[..12.min(bytes.len())]).into_owned(),
                         ),
+                        Rx::Close => closed = true,
                         _ => {}
                     }
                 }
@@ -204,6 +206,9 @@ fn uploads_complete_however_the_body_arrives() {
                 "{}: in reads of {size}, the upload never completed; sent {sent:?}",
                 v["name"]
             );
+            // UP-5: the response says `Connection: close`, and the sender
+            // has nothing more to send.
+            assert!(closed, "{}: in reads of {size}, never closed", v["name"]);
         }
     }
 }
