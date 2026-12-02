@@ -24,14 +24,15 @@ pub const UNICAST_GUARD_US: u64 = 3 * TU;
 /// AWDL-16: how far from a slot's edges multicast keeps.
 pub const MULTICAST_GUARD_US: u64 = 16 * TU;
 
-/// Where this node is in the AW schedule: the AW count at a slot boundary,
-/// and when that boundary was.
+/// Where this node is in the AW schedule: a moment, how far into its slot
+/// that moment was, and the AW count at the start of that slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Clock {
-    /// The start of the slot holding `aw_counter`, clamped to the local epoch.
-    last: Time,
-    /// Portion of that slot before the local epoch, in microseconds.
-    before_epoch_us: u64,
+    /// When the schedule was last set.
+    anchor: Time,
+    /// How far into its slot `anchor` was, in microseconds. Kept apart from
+    /// `anchor` because the slot can have started before our clock's zero.
+    phase_us: u64,
     aw_counter: u16,
 }
 
@@ -39,15 +40,15 @@ impl Clock {
     /// A schedule of our own, starting a slot at `now`.
     pub const fn new(now: Time) -> Clock {
         Clock {
-            last: now,
-            before_epoch_us: 0,
+            anchor: now,
+            phase_us: 0,
             aw_counter: 0,
         }
     }
 
+    /// Microseconds since the start of the slot holding `aw_counter`.
     fn since(&self, now: Time) -> u64 {
-        // Only the low bits select an AW or slot, including at the u64 wrap.
-        now.since(self.last).wrapping_add(self.before_epoch_us)
+        now.since(self.anchor) + self.phase_us
     }
 
     /// Microseconds to the next slot boundary, in `1..=SLOT_US`.
@@ -96,9 +97,8 @@ impl Clock {
     /// `next_tu` TU away, and the slot holds AW `aw_counter`.
     pub fn update(&mut self, now: Time, next_tu: u16, aw_counter: u16) {
         let next = (next_tu as u64).min(SLOT_TU);
-        let phase_us = (SLOT_TU - next) * TU;
-        self.last = now.minus(phase_us);
-        self.before_epoch_us = phase_us.saturating_sub(now.micros());
+        self.anchor = now;
+        self.phase_us = (SLOT_TU - next) * TU;
         self.aw_counter = aw_counter & !(PRESENCE_MODE as u16 - 1);
     }
 
