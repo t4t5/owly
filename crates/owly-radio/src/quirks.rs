@@ -45,6 +45,11 @@ pub struct Quirk {
     /// selection, which doesn't use it yet.
     #[serde(default)]
     pub supports_tx_ldpc: bool,
+    /// The data frame rate, as radio.toml's `tx_rate` takes it, which
+    /// overrides it. Unset, owly-awdl's basic rate. The rate is fixed: it
+    /// doesn't fall back for a peer too far away for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_rate: Option<String>,
     /// Send broadcast and multicast as unicast to each peer: the firmware
     /// never sends group frames from the ad-hoc cell.
     #[serde(default)]
@@ -172,6 +177,13 @@ impl Quirk {
         if self.ibss_rejoin_secs == Some(0) {
             return Err("ibss_rejoin_secs must be greater than zero".into());
         }
+        if let Some(r) = &self.tx_rate
+            && owly_awdl::TxRate::parse(r).is_none()
+        {
+            return Err(format!(
+                "tx_rate is a rate in Mbit/s (6, 9, 12, 18, 24, 36, 48 or 54), or mcs0 to mcs15 with an optional -sgi, not {r:?}"
+            ));
+        }
         Ok(())
     }
 }
@@ -213,6 +225,7 @@ mod tests {
             (Mode::ActiveMonitor, vec![149, 44, 6])
         );
         assert!(usb.rx_ampdu, "legacy turned -A on there");
+        assert_eq!(usb.tx_rate.as_deref(), Some("mcs4"));
         let (mt7921, _) = quirks.get("mt7921e", None);
         assert_eq!(mt7921.mode, Mode::ActiveMonitor);
         assert_eq!(mt7921.channels, [6]);
@@ -305,5 +318,7 @@ mod tests {
         assert!(Quirks::parse(&ok.replace("shared", "sharde")).is_err());
         assert!(Quirks::parse(&format!("{ok}channels = [36]\n")).is_err());
         assert!(Quirks::parse(&ok.replace("shared", "active-monitor")).is_ok());
+        assert!(Quirks::parse(&format!("{ok}tx_rate = \"mcs4\"\n")).is_ok());
+        assert!(Quirks::parse(&format!("{ok}tx_rate = \"mcs16\"\n")).is_err());
     }
 }
