@@ -177,14 +177,16 @@ impl Quirk {
         if self.ibss_rejoin_secs == Some(0) {
             return Err("ibss_rejoin_secs must be greater than zero".into());
         }
-        if let Some(r) = &self.tx_rate
-            && owly_awdl::TxRate::parse(r).is_none()
-        {
-            return Err(format!(
-                "tx_rate is a rate in Mbit/s (6, 9, 12, 18, 24, 36, 48 or 54), or mcs0 to mcs15 with an optional -sgi, not {r:?}"
-            ));
-        }
+        self.tx_rate()?;
         Ok(())
+    }
+
+    /// The driver's data frame rate, if it gives one.
+    pub fn tx_rate(&self) -> Result<Option<owly_awdl::TxRate>, String> {
+        self.tx_rate
+            .as_deref()
+            .map(crate::config::parse_tx_rate)
+            .transpose()
     }
 }
 

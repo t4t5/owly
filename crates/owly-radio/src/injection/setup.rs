@@ -317,11 +317,10 @@ impl Setup<'_> {
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| "owly".into());
         let mut awdl = owly_awdl::Config::new(addr, &name, radio);
-        // radio.toml's rate, else the driver's; check() parsed the latter.
-        if let Some(rate) = self.settings.tx_rate.or_else(|| {
-            let r = self.station.quirk.tx_rate.as_deref()?;
-            owly_awdl::TxRate::parse(r)
-        }) {
+        // radio.toml's rate, else the driver's, which the table refused
+        // at load if it didn't parse.
+        let quirk_rate = self.station.quirk.tx_rate().ok().flatten();
+        if let Some(rate) = self.settings.tx_rate.or(quirk_rate) {
             awdl.rate = rate;
         }
         awdl.accept_addba = self
