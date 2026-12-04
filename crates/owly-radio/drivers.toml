@@ -38,6 +38,9 @@
 #                peer visits a fixed radio's channel for a slot or two, and a
 #                frame retried past the visit holds up every frame behind it;
 #                Intel and MT76x2U TX status also stalls after channel changes
+#   tx_rate      the data frame rate, as radio.toml's tx_rate takes it, which
+#                overrides it (default: owly-awdl's basic rate, 12 Mbit/s).
+#                Fixed: it doesn't fall back for a peer too far away for it
 #   supports_tx_ldpc
 #                the driver can LDPC-encode injected frames, for owly-awdl's
 #                rate selection (not used yet)
@@ -81,7 +84,8 @@ mode = "active-monitor"
 channels = [149, 44, 6]
 rx_ampdu = true
 supports_tx_ldpc = true
-notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs."
+tx_rate = "mcs4"
+notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs. Sending to an iPhone 12 (iOS 26.1) on 149 at MCS 4 rather than 12 Mbit/s: a 4.5 MB photo in 4.7 s instead of 8.7 s, a 38 MB video in 37 s instead of 112 s; MCS 7 was no faster. Behind a wall, at the edge of range, MCS 4 reached the phone as often as 12 Mbit/s (one photo in two), while at MCS 7 the phone never saw the computer."
 
 [drivers.iwlwifi]
 status = "tested"
