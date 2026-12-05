@@ -39,23 +39,61 @@ pub struct Station {
     pub source: Source,
     /// None when nl80211 couldn't be read.
     pub wiphy: Option<Wiphy>,
+    /// The global regulatory domain, `00` for the world.
+    pub regdom: Option<String>,
+    /// rfkill blocks the card: Wi-Fi is turned off.
+    pub blocked: bool,
 }
 
 impl Station {
     /// The channels to try where the mode picks one, in order, of those
     /// the card may transmit on: as frequencies.
     pub fn tx_channels(&self, settings: &Settings) -> Vec<u32> {
-        let order = settings.channels.as_ref().unwrap_or(&self.quirk.channels);
-        order
+        self.channel_order(settings)
+            .filter(|f| self.card_may_transmit(*f))
+            .filter(|f| *f < 5000 || !self.world_only(settings))
+            .collect()
+    }
+
+    /// Whether the world's regulatory domain keeps AirDrop off 5 GHz: the
+    /// kernel's domain is `00`, the driver doesn't keep its own and
+    /// `/etc/owly/radio.toml` names no country to ask for. The world's
+    /// domain makes 5 GHz no-IR, but the channels a card has heard an AP
+    /// on can lose that flag (cfg80211's beacon hints), and a phone never
+    /// comes to a computer that runs AirDrop there.
+    ///
+    /// Only exclusive and active-monitor modes, which take the station off
+    /// its AP and pick a channel of their own.
+    pub fn world_only(&self, settings: &Settings) -> bool {
+        matches!(self.quirk.mode, Mode::Exclusive | Mode::ActiveMonitor)
+            && settings.country.is_none()
+            && self.regdom.as_deref() == Some("00")
+            && !self.wiphy.as_ref().is_some_and(|w| w.self_managed_reg)
+    }
+
+    /// Whether [`Station::world_only`] left out a 5 GHz channel the card
+    /// would otherwise have transmitted on.
+    fn kept_off_5ghz(&self, settings: &Settings) -> bool {
+        self.world_only(settings)
+            && self
+                .channel_order(settings)
+                .any(|f| f > 5000 && self.card_may_transmit(f))
+    }
+
+    fn channel_order<'a>(&'a self, settings: &'a Settings) -> impl Iterator<Item = u32> + 'a {
+        settings
+            .channels
+            .as_ref()
+            .unwrap_or(&self.quirk.channels)
             .iter()
             .filter_map(|c| social_freq(*c))
-            .filter(|f| {
-                self.wiphy
-                    .as_ref()
-                    .and_then(|w| w.channel(*f))
-                    .is_some_and(|c| c.may_transmit())
-            })
-            .collect()
+    }
+
+    fn card_may_transmit(&self, freq: u32) -> bool {
+        self.wiphy
+            .as_ref()
+            .and_then(|w| w.channel(freq))
+            .is_some_and(|c| c.may_transmit())
     }
 
     pub fn has(&self, t: IfType) -> bool {
@@ -140,6 +178,7 @@ pub fn find_station(ops: &dyn Ops, settings: &Settings) -> Result<Station, Missi
         .phy(&name)
         .ok_or_else(|| missing("hardware", format!("{name} has no Wi-Fi radio behind it.")))?;
     let wiphy = ops.wiphy(&phy);
+    let blocked = ops.rfkill_blocked(&phy);
     let mut quirk = quirk.clone();
     // Concurrent mode keeps Wi-Fi connected; with none to keep, exclusive
     // mode runs instead, as it did on these cards before.
@@ -157,6 +196,8 @@ pub fn find_station(ops: &dyn Ops, settings: &Settings) -> Result<Station, Missi
         quirk,
         source,
         wiphy,
+        regdom: ops.regdom(),
+        blocked,
     })
 }
 
@@ -185,7 +226,8 @@ pub struct Card {
     /// The global regulatory domain.
     pub regdom: Option<String>,
     /// AWDL's social channels (AWDL-11), and whether the card may transmit
-    /// on each.
+    /// on each. In [`capabilities`], 5 GHz is `world` where
+    /// [`Station::world_only`] keeps AirDrop off it.
     pub channels: Vec<ChannelUse>,
 }
 
@@ -195,7 +237,9 @@ pub struct ChannelUse {
     pub freq: u32,
     /// The card has it and may start transmitting there.
     pub transmit: bool,
-    /// Why not, when it may not: `absent`, `disabled`, `no-ir` or `radar`.
+    /// Why not, when it may not: `absent`, `disabled`, `no-ir` or `radar`
+    /// from the card, or `world`: the world's regulatory domain and no
+    /// country set, which keep AirDrop off 5 GHz.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<&'static str>,
 }
@@ -268,7 +312,20 @@ pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
     caps.device = station.device.clone();
     caps.status = Some(station.quirk.status);
     caps.mode = Some(station.quirk.mode);
-    let card = card(ops, &station);
+    let mut card = card(ops, &station);
+    // As tx_channels() sees them, so the channels agree with the one picked.
+    if let Some(c) = &mut card
+        && station.world_only(settings)
+    {
+        for ch in c
+            .channels
+            .iter_mut()
+            .filter(|ch| ch.freq > 5000 && ch.transmit)
+        {
+            ch.transmit = false;
+            ch.why = Some("world");
+        }
+    }
     caps.card = card.clone();
     caps.issues
         .splice(0..0, station.quirk.issues.iter().cloned());
@@ -281,6 +338,10 @@ pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
     };
     if let Some(m) = mode_problem(&station, settings, card) {
         caps.missing.push(m);
+        return caps;
+    }
+    if station.blocked {
+        caps.missing.push(missing("radio", turned_off()));
         return caps;
     }
     match station.quirk.mode {
@@ -321,6 +382,10 @@ pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
                     .push(missing("radio", no_channel(settings, card)));
             }
         }
+    }
+    // Where no channel is left, no_channel() says it already.
+    if caps.channel.is_some() && station.kept_off_5ghz(settings) {
+        caps.issues.push(world_5ghz().into());
     }
     caps
 }
@@ -387,6 +452,15 @@ pub fn missing(id: &'static str, say: impl Into<String>) -> Missing {
         id,
         say: say.into(),
     }
+}
+
+/// rfkill blocks the card.
+pub fn turned_off() -> &'static str {
+    "Wi-Fi is turned off on this computer. Turn it on to use AirDrop."
+}
+
+fn world_5ghz() -> &'static str {
+    "The kernel's regulatory domain is the world's, which keeps AirDrop off 5 GHz; set country in /etc/owly/radio.toml to where you are."
 }
 
 pub fn wrong_channel(freq: u32) -> String {

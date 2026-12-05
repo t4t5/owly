@@ -35,6 +35,13 @@ pub trait Ops: Send + Sync {
     fn phy(&self, iface: &str) -> Option<String>;
     /// What the wiphy can do.
     fn wiphy(&self, phy: &str) -> Option<Wiphy>;
+    /// Whether rfkill blocks the wiphy, by a switch or in software (a
+    /// desktop's Wi-Fi or airplane-mode toggle). While it does, the card's
+    /// interfaces don't come up.
+    fn rfkill_blocked(&self, phy: &str) -> bool {
+        let _ = phy;
+        false
+    }
     fn mac(&self, iface: &str) -> Option<MacAddr>;
     fn index(&self, iface: &str) -> Option<u32>;
     fn exists(&self, iface: &str) -> bool;
@@ -84,6 +91,7 @@ pub trait Ops: Send + Sync {
 pub struct System;
 
 const NET: &str = "/sys/class/net";
+const IEEE80211: &str = "/sys/class/ieee80211";
 
 impl System {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<()> {
@@ -185,6 +193,19 @@ impl Ops for System {
     fn wiphy(&self, phy: &str) -> Option<Wiphy> {
         let index = self.wiphy_index(phy).ok()?;
         Nl80211::open().ok()?.wiphy(index).ok()
+    }
+
+    fn rfkill_blocked(&self, phy: &str) -> bool {
+        fs::read_dir(Path::new(IEEE80211).join(phy))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("rfkill"))
+            .any(|e| {
+                ["soft", "hard"]
+                    .iter()
+                    .any(|f| fs::read_to_string(e.path().join(f)).is_ok_and(|v| v.trim() != "0"))
+            })
     }
 
     fn mac(&self, iface: &str) -> Option<MacAddr> {
