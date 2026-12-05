@@ -61,8 +61,12 @@ impl Station {
     /// domain makes 5 GHz no-IR, but the channels a card has heard an AP
     /// on can lose that flag (cfg80211's beacon hints), and a phone never
     /// comes to a computer that runs AirDrop there.
+    ///
+    /// Only exclusive and active-monitor modes, which take the station off
+    /// its AP and pick a channel of their own.
     pub fn world_only(&self, settings: &Settings) -> bool {
-        settings.country.is_none()
+        matches!(self.quirk.mode, Mode::Exclusive | Mode::ActiveMonitor)
+            && settings.country.is_none()
             && self.regdom.as_deref() == Some("00")
             && !self.wiphy.as_ref().is_some_and(|w| w.self_managed_reg)
     }
@@ -222,7 +226,7 @@ pub struct Card {
     /// The global regulatory domain.
     pub regdom: Option<String>,
     /// AWDL's social channels (AWDL-11), and whether the card may transmit
-    /// on each. In [`capabilities`], 5 GHz counts as no-IR where
+    /// on each. In [`capabilities`], 5 GHz is `world` where
     /// [`Station::world_only`] keeps AirDrop off it.
     pub channels: Vec<ChannelUse>,
 }
@@ -233,7 +237,9 @@ pub struct ChannelUse {
     pub freq: u32,
     /// The card has it and may start transmitting there.
     pub transmit: bool,
-    /// Why not, when it may not: `absent`, `disabled`, `no-ir` or `radar`.
+    /// Why not, when it may not: `absent`, `disabled`, `no-ir` or `radar`
+    /// from the card, or `world`: the world's regulatory domain and no
+    /// country set, which keep AirDrop off 5 GHz.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<&'static str>,
 }
@@ -317,7 +323,7 @@ pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
             .filter(|ch| ch.freq > 5000 && ch.transmit)
         {
             ch.transmit = false;
-            ch.why = Some("no-ir");
+            ch.why = Some("world");
         }
     }
     caps.card = card.clone();
@@ -378,10 +384,7 @@ pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
         }
     }
     // Where no channel is left, no_channel() says it already.
-    if caps.channel.is_some()
-        && station.quirk.mode != Mode::Shared
-        && station.kept_off_5ghz(settings)
-    {
+    if caps.channel.is_some() && station.kept_off_5ghz(settings) {
         caps.issues.push(world_5ghz().into());
     }
     caps

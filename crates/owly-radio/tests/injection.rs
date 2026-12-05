@@ -1091,7 +1091,7 @@ fn probe_keeps_off_5ghz_under_the_worlds_domain() {
     );
     // The channels agree with the one picked.
     let why: Vec<_> = caps.card.unwrap().channels.iter().map(|c| c.why).collect();
-    assert_eq!(why, [None, Some("no-ir"), Some("no-ir")]);
+    assert_eq!(why, [None, Some("world"), Some("world")]);
 
     // With a country to ask for, 149 as before, and nothing to say.
     let mut settings = fx.settings();
@@ -1124,6 +1124,20 @@ fn probe_keeps_off_5ghz_under_the_worlds_domain() {
         "{:?}",
         caps.issues
     );
+
+    // Concurrent mode keeps the station on its AP and isn't concerned:
+    // its channels are left alone.
+    let fx = Fx::with(|o| {
+        ax211(o);
+        o.wiphy.lock().unwrap().self_managed_reg = false;
+        world_with_beacon_hints(o);
+    });
+    let mut settings = fx.settings();
+    settings.channels = Some(vec![149, 6]);
+    let caps = fx.backend_with(settings).probe();
+    assert_eq!(caps.mode, Some(Mode::Concurrent));
+    assert_eq!(caps.channel, Some(149));
+    assert!(caps.card.unwrap().channels.iter().all(|c| c.transmit));
 }
 
 #[tokio::test(flavor = "multi_thread")]
