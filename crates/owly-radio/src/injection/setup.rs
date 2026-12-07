@@ -2,6 +2,7 @@
 //! recorded in the journal before it's made. A setup that fails undoes
 //! itself from the journal.
 
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -12,13 +13,16 @@ use owly_awdl::{Channel, Presence, RadioConstraints};
 
 use crate::radio::{Announce, Error, MacAddr};
 
-use super::{AP, IBSS, MONITOR, Settings};
+use super::{AP, GO, IBSS, MONITOR, Settings};
 use crate::journal::{Journal, Step};
 use crate::nl80211::{IfType, Kind};
 use crate::probe::{self, Station, social_channel};
 use crate::quirks::Mode;
 use crate::rundir::Process;
 use crate::sys::Ops;
+
+/// How long the active monitor has to take a channel while it's busy.
+const BUSY_WAIT: Duration = Duration::from_millis(500);
 
 /// What a setup leaves for AWDL.
 pub(crate) struct Prepared {
@@ -28,6 +32,18 @@ pub(crate) struct Prepared {
     pub announce: Announce,
     /// The hidden AP's hostapd, when the mode runs one.
     pub hostapd: Option<Child>,
+    /// The ad-hoc cell, its frequency and how often to rejoin it, when the
+    /// driver's `ibss_rejoin_secs` asks for that.
+    pub rejoin: Option<(String, u32, Duration)>,
+    /// The station a concurrent session runs beside.
+    pub beside: Option<Beside>,
+}
+
+/// The connected station a concurrent session runs beside, and its AP's
+/// frequency: the session ends if it leaves it.
+pub(crate) struct Beside {
+    pub station: String,
+    pub freq: u32,
 }
 
 /// Sets the radio up in the station's mode. Undoes what it did if a step
@@ -47,6 +63,7 @@ pub(crate) fn prepare(
     let result = match s.station.quirk.mode {
         Mode::Shared => s.shared(),
         Mode::Exclusive | Mode::ActiveMonitor => s.exclusive(),
+        Mode::Concurrent => s.concurrent(),
     };
     result.inspect_err(|_| {
         if let Err(stuck) = s.journal.undo(ops) {
@@ -82,24 +99,12 @@ impl Setup<'_> {
     /// associated. A monitor interface carries the station's MAC, and the
     /// station ACKs the phone's unicast.
     fn shared(&mut self) -> Result<Prepared, Error> {
-        let ops = self.ops;
         let name = self.station.name.clone();
-        // Wi-Fi takes a few seconds after a driver reload to associate and
-        // get an address; don't judge a link that's still coming up.
-        let mut freq = None;
-        for _ in 0..15 {
-            freq = ops.link_freq(&name);
-            if freq.is_some() && ops.gateway_reachable(&name) {
-                break;
-            }
-            freq = None;
-            ops.sleep(Duration::from_secs(1));
-        }
-        let Some(freq) = freq else {
-            return Err(Error::not_now(
+        let freq = self.connected_freq().ok_or_else(|| {
+            Error::not_now(
                 "Wi-Fi isn't connected (or isn't passing traffic), and AirDrop shares its channel. Connect to Wi-Fi and try again.",
-            ));
-        };
+            )
+        })?;
         let channel =
             social_channel(freq).ok_or_else(|| Error::not_now(probe::wrong_channel(freq)))?;
         let sta_mac = self.station_mac()?;
@@ -127,6 +132,90 @@ impl Setup<'_> {
             presence: Presence::Share,
         };
         Ok(self.finish(Mode::Shared, radio, sta_mac, Announce::SHARED, None))
+    }
+
+    /// The frequency of the station's AP once it's associated and its
+    /// gateway answers. Wi-Fi takes a few seconds after a driver reload to
+    /// associate and get an address; don't judge a link that's still coming
+    /// up.
+    fn connected_freq(&self) -> Option<u32> {
+        let name = &self.station.name;
+        for _ in 0..15 {
+            if let Some(freq) = self.ops.link_freq(name)
+                && self.ops.gateway_reachable(name)
+            {
+                return Some(freq);
+            }
+            self.ops.sleep(Duration::from_secs(1));
+        }
+        None
+    }
+
+    /// Concurrent mode: the station left associated wherever it is, and
+    /// a P2P group owner on a social channel beside it, on a random local
+    /// MAC that the monitor and AWDL carry too. The GO ACKs the phone's
+    /// unicast. Nothing falls back to taking Wi-Fi down.
+    fn concurrent(&mut self) -> Result<Prepared, Error> {
+        let ops = self.ops;
+        let name = self.station.name.clone();
+        let freqs = self.station.tx_channels(self.settings);
+        if freqs.is_empty() {
+            return Err(no_channels());
+        }
+        let station_freq = self.connected_freq().ok_or_else(|| {
+            Error::not_now(
+                "Wi-Fi isn't connected (or isn't passing traffic), and this card's AirDrop runs beside it. Connect to Wi-Fi and try again.",
+            )
+        })?;
+        let mac = random_local_mac()
+            .map_err(|e| Error::no_radio(format!("Couldn't pick a MAC address: {e}")))?;
+
+        if ops.exists(GO) {
+            let _ = ops.del_iface(GO);
+        }
+        self.record(Step::Interface { name: GO.into() })?;
+        if let Err(e) = ops.add_iface(&self.station.phy, GO, Kind::P2pGo) {
+            let _ = self.journal.discard_last();
+            return Err(Error::no_radio(format!(
+                "Couldn't add a P2P group owner to {}: {e}",
+                self.station.phy
+            )));
+        }
+        ops.set_managed(GO, false);
+        // IP runs on awdl0, as on exclusive mode's cell.
+        let _ = ops.sysctl(&format!("net/ipv6/conf/{GO}/disable_ipv6"), "1");
+        ops.set_mac(GO, mac)
+            .and_then(|()| ops.set_up(GO, true))
+            .map_err(|e| Error::no_radio(format!("Couldn't bring up {GO}: {e}")))?;
+        let freq = freqs
+            .iter()
+            .copied()
+            .find(|&f| match ops.start_go(GO, f, mac) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::info!("no P2P group owner on {f} MHz: {e}");
+                    false
+                }
+            })
+            .ok_or_else(|| {
+                Error::no_radio("Couldn't start the P2P group owner on any of AirDrop's channels.")
+            })?;
+        self.monitor(Kind::Monitor { active: false }, mac)?;
+        let channel = social_channel(freq).expect("a social channel");
+        tracing::info!(
+            station = %name, driver = %self.station.driver, channel,
+            "P2P group owner on channel {channel}, beside {name} on {station_freq} MHz"
+        );
+        let radio = RadioConstraints {
+            channel: Channel(channel),
+            presence: Presence::Fixed,
+        };
+        let mut prepared = self.finish(Mode::Concurrent, radio, mac, Announce::FIXED, None);
+        prepared.beside = Some(Beside {
+            station: name,
+            freq: station_freq,
+        });
+        Ok(prepared)
     }
 
     /// Exclusive and active-monitor modes: the station off the air, and
@@ -171,11 +260,18 @@ impl Setup<'_> {
         }
 
         let mut hostapd = None;
+        let mut rejoin = None;
         let freq = if mode == Mode::ActiveMonitor {
             self.active_monitor(sta_mac, &freqs)?
         } else {
             let freq = if self.station.has(IfType::Adhoc) {
-                self.ibss_cell(sta_mac, &freqs)?
+                let (cell, freq) = self.ibss_cell(sta_mac, &freqs)?;
+                rejoin = self
+                    .station
+                    .quirk
+                    .ibss_rejoin_secs
+                    .map(|s| (cell, freq, Duration::from_secs(s)));
+                freq
             } else {
                 let (freq, child) = self.ap_cell(sta_mac, &freqs)?;
                 hostapd = Some(child);
@@ -196,7 +292,9 @@ impl Setup<'_> {
             channel: Channel(channel),
             presence: Presence::Fixed,
         };
-        Ok(self.finish(mode, radio, sta_mac, Announce::FIXED, hostapd))
+        let mut prepared = self.finish(mode, radio, sta_mac, Announce::FIXED, hostapd);
+        prepared.rejoin = rejoin;
+        Ok(prepared)
     }
 
     /// AWDL on `radio`, on the station's MAC (AWDL-2), named after the
@@ -230,11 +328,14 @@ impl Setup<'_> {
             awdl.no_ack = no_ack;
         }
         awdl.amsdu = self.settings.tx_amsdu;
+        awdl.unicast_groups = self.station.quirk.unicast_groups;
         Prepared {
             mode,
             awdl,
             announce,
             hostapd,
+            rejoin: None,
+            beside: None,
         }
     }
 
@@ -332,7 +433,7 @@ impl Setup<'_> {
     /// Cards that refuse an ad-hoc interface beside the station, even down
     /// (some AX211s), get the station itself made the cell. Returns the
     /// frequency it started on.
-    fn ibss_cell(&mut self, mac: MacAddr, freqs: &[u32]) -> Result<u32, Error> {
+    fn ibss_cell(&mut self, mac: MacAddr, freqs: &[u32]) -> Result<(String, u32), Error> {
         let ops = self.ops;
         let name = self.station.name.clone();
         if ops.exists(IBSS) {
@@ -379,7 +480,7 @@ impl Setup<'_> {
             }
             // mac80211 scans the channel once before it starts the cell.
             if self.wait(Duration::from_secs(10), || ops.link_freq(&cell) == Some(f)) {
-                return Ok(f);
+                return Ok((cell, f));
             }
             tracing::info!("the ad-hoc cell on {f} MHz didn't start");
             let _ = ops.leave_ibss(&cell);
@@ -460,9 +561,32 @@ impl Setup<'_> {
             .map_err(|e| Error::no_radio(format!("Couldn't make {name} a monitor: {e}")))?;
         self.monitor(Kind::Monitor { active: true }, mac)?;
         for &f in freqs {
-            let _ = ops.set_freq(&name, f);
-            match ops.set_freq(MONITOR, f) {
-                Ok(()) => return Ok(f),
+            // wpa_supplicant lets go of the station a moment after
+            // NetworkManager does, and makes it a station again as it goes.
+            // If that happens after the station became a monitor, cfg80211
+            // won't tune the monitor (EBUSY) until the station is a monitor
+            // again.
+            let mut tries = 0;
+            let mut tuned = Ok(());
+            self.wait(BUSY_WAIT, || {
+                tries += 1;
+                if let Some(t) = ops.iface_type(&name).filter(|t| t != "monitor") {
+                    tracing::info!("{name} is {t} again; making it a monitor");
+                    let _ = ops.set_up(&name, false);
+                    let _ = ops.set_kind(&name, Kind::Monitor { active: false });
+                    let _ = ops.set_up(&name, true);
+                }
+                let _ = ops.set_freq(&name, f);
+                tuned = ops.set_freq(MONITOR, f);
+                !matches!(&tuned, Err(e) if e.kind() == io::ErrorKind::ResourceBusy)
+            });
+            match tuned {
+                Ok(()) => {
+                    if tries > 1 {
+                        tracing::info!("the active monitor tuned to {f} MHz after {tries} tries");
+                    }
+                    return Ok(f);
+                }
                 Err(e) => tracing::info!("the active monitor can't tune to {f} MHz: {e}"),
             }
         }
@@ -491,6 +615,14 @@ fn no_channels() -> Error {
     Error::no_radio(
         "This Wi-Fi card may not transmit on any of AirDrop's channels (6, 44, 149) here.",
     )
+}
+
+/// A random, locally administered unicast MAC.
+fn random_local_mac() -> std::io::Result<MacAddr> {
+    let mut b = [0u8; 6];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut b)?;
+    b[0] = (b[0] & 0xfc) | 0x02;
+    Ok(MacAddr(b))
 }
 
 /// Gives the cell or hidden AP the station's MAC, the address the phone

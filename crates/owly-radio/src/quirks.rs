@@ -28,7 +28,8 @@ pub struct Quirk {
     #[serde(default)]
     pub mt76_pm_off: bool,
     /// The social channels to try, in order, where the mode picks its own
-    /// (exclusive and active monitor). Shared mode uses the AP's.
+    /// (exclusive, active monitor and concurrent). Shared mode uses the
+    /// AP's.
     #[serde(default = "default_channels")]
     pub channels: Vec<u8>,
     /// Accept the phone's Block Ack session (AWDL-15). Needs
@@ -44,6 +45,14 @@ pub struct Quirk {
     /// selection, which doesn't use it yet.
     #[serde(default)]
     pub supports_tx_ldpc: bool,
+    /// Send broadcast and multicast as unicast to each peer: the firmware
+    /// never sends group frames from the ad-hoc cell.
+    #[serde(default)]
+    pub unicast_groups: bool,
+    /// Leave and rejoin the ad-hoc cell this often, in seconds: the
+    /// firmware stops sending to its stations from the cell's first beacon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ibss_rejoin_secs: Option<u64>,
     /// Known problems on this hardware, one sentence each, for the person
     /// at the computer. The probe reports them.
     #[serde(default)]
@@ -66,6 +75,9 @@ pub enum Mode {
     Exclusive,
     /// Wi-Fi down for the session, an active monitor in its place.
     ActiveMonitor,
+    /// AWDL on a channel of its own beside the connected station, through
+    /// a P2P group owner the firmware schedules alongside it.
+    Concurrent,
 }
 
 impl fmt::Display for Mode {
@@ -74,6 +86,7 @@ impl fmt::Display for Mode {
             Mode::Shared => "shared",
             Mode::Exclusive => "exclusive",
             Mode::ActiveMonitor => "active-monitor",
+            Mode::Concurrent => "concurrent",
         })
     }
 }
@@ -156,6 +169,9 @@ impl Quirk {
         if self.channels.is_empty() {
             return Err("channels is empty".into());
         }
+        if self.ibss_rejoin_secs == Some(0) {
+            return Err("ibss_rejoin_secs must be greater than zero".into());
+        }
         Ok(())
     }
 }
@@ -185,7 +201,7 @@ mod tests {
     #[test]
     fn every_mode_legacy_ran_is_here() {
         let quirks = packaged();
-        let (intel, _) = quirks.get("iwlwifi", Some("8086:51f0"));
+        let (intel, _) = quirks.get("iwlwifi", Some("8086:51f1"));
         assert_eq!(
             (intel.status, intel.mode),
             (Status::Tested, Mode::Exclusive)
@@ -206,6 +222,11 @@ mod tests {
     #[test]
     fn devices_the_driver_entry_is_wrong_for() {
         let quirks = packaged();
+        // The XPS 9320's AX211 runs beside its station.
+        let (q, source) = quirks.get("iwlwifi", Some("8086:51f0"));
+        assert_eq!(source, Source::Device);
+        assert_eq!((q.status, q.mode), (Status::Tested, Mode::Concurrent));
+        assert_eq!(q.channels, [6]);
         // The MT7927 runs on the MT7925's driver, but isn't heard.
         let (q, source) = quirks.get("mt7925e", Some("14c3:7927"));
         assert_eq!(source, Source::Device);
@@ -237,6 +258,37 @@ mod tests {
         assert!(!q.reconnect_after_monitor);
         assert_eq!(q.channels, [44, 149, 6]);
         assert_eq!(q.notes, "");
+    }
+
+    #[test]
+    fn intel_8265_workarounds_are_opt_in_and_device_specific() {
+        let quirks = packaged();
+        let (q, source) = quirks.get("iwlwifi", Some("8086:24fd"));
+        assert_eq!(source, Source::Device);
+        assert_eq!(q.status, Status::Untested);
+        assert_eq!(q.mode, Mode::Exclusive);
+        assert_eq!(q.channels, [6]);
+        assert!(q.unicast_groups);
+        assert_eq!(q.ibss_rejoin_secs, Some(9));
+
+        for id in ["8086:51f0", "8086:24f3", "8086:095a"] {
+            let (q, _) = quirks.get("iwlwifi", Some(id));
+            assert!(!q.unicast_groups, "unexpected workaround for {id}");
+            assert_eq!(q.ibss_rejoin_secs, None);
+        }
+    }
+
+    #[test]
+    fn a_zero_ibss_rejoin_interval_is_rejected_before_starting_the_radio() {
+        let result = Quirks::parse(
+            r#"
+            [drivers.iwlwifi]
+            status = "untested"
+            mode = "exclusive"
+            ibss_rejoin_secs = 0
+            "#,
+        );
+        assert!(result.is_err(), "a zero interval panics the supervisor");
     }
 
     #[test]

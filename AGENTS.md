@@ -10,6 +10,10 @@
 - Requirement IDs are cited across the code and in `tests/coverage.toml`, so they never change or get reused: a removed requirement stays as `**ID** *withdrawn*`. Section numbers are cited too, so don't renumber them.
 - `cargo xtask coverage` reads requirement IDs from `docs/SPEC.md` and `docs/implementation.md`, and the `T-*` test table from `docs/conformance.md`.
 
+## Library crates
+
+`owly-awdl`, `owly-airdrop` and `owly-radio` are public libraries for other AirDrop and AWDL projects, not only Owly's own app, so spec coverage (`docs/SPEC.md`) or new backends (`Air`, `Netif`, `Backend`) for other hardware are in scope even when nothing in Owly calls them yet. Treat additions there as public API: cite spec requirement IDs, follow the error style of sibling modules but don't collapse failures a caller would need to tell apart (such as "not this record" and "a version we don't know") into one `None`, and keep unknown versions or reserved fields visible rather than dropping them.
+
 ## Legacy
 
 "Legacy" in code and docs means `omdrop-owl` 0.3.0 and older, the patched OWL and the shell and Python around it that Owly replaces. Its code is at the `v0.3.0` tag: read a file it cites, such as `patches/owl-04-election-metric.patch`, with `git show v0.3.0:<path>`.
