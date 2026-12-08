@@ -25,9 +25,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owlyd::api::{self, RadioProxy};
 use serde::Serialize;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::mpsc;
+use tokio::time::error::Elapsed;
 
 use crate::doctor;
+use crate::json::Event;
 use crate::radio;
 
 /// The interfaces NetworkManager must leave alone.
@@ -36,6 +40,10 @@ const OURS: [&str; 5] = ["awdl0", "owlymon0", "owlyibss0", "owlyap0", "owlygo0"]
 /// Where distributions put NetworkManager when it isn't on `PATH`: openSUSE
 /// has it in `/usr/sbin`, which a normal user's `PATH` leaves out.
 const NM_DIRS: [&str; 2] = ["/usr/sbin", "/sbin"];
+
+/// How long `owly receive` gets to start, and the tester to send the photo.
+const READY_WAIT: Duration = Duration::from_secs(20);
+const PHOTO_WAIT: Duration = Duration::from_secs(120);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -244,18 +252,18 @@ pub async fn run(bus: Option<&str>, args: Args) -> Result<ExitCode, String> {
     if let Path_::Owly(owly) = &path {
         let dir = std::env::temp_dir().join(format!("owly-test-{}", report.time));
         let _ = std::fs::create_dir_all(&dir);
-        // It accepts by itself: its prompt would be hidden, and would
-        // compete with this one for stdin.
-        receiver = Command::new(owly)
-            .args(["receive", "--accept", "--dir"])
-            .arg(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok();
         println!("receiving into {}", dir.display());
+        if let Some(mut r) = Receiver::spawn(owly, &dir) {
+            match r.ready(READY_WAIT).await {
+                Ok(()) => receiver = Some(r),
+                Err(NotReady::Late) => {
+                    let s = READY_WAIT.as_secs();
+                    println!("  owly receive hasn't said it's ready after {s} s");
+                    receiver = Some(r);
+                }
+                Err(NotReady::Stopped(status)) => println!("  owly receive stopped ({status})"),
+            }
+        }
     }
     let window_ping = match &gateway {
         Some(gw) => Some(spawn_ping(&station, gw, None)?),
@@ -288,8 +296,25 @@ pub async fn run(bus: Option<&str>, args: Args) -> Result<ExitCode, String> {
     } else {
         let shown = ask("Does this computer show up in the iPhone's AirDrop share sheet?");
         report.step("shown on the phone", shown.result(), "", None);
-        let got = ask("Send a photo from the iPhone to this computer. Did it arrive?");
-        report.step("phone -> computer", got.result(), "", None);
+        match &mut receiver {
+            Some(r) => {
+                println!("Send a photo from the iPhone to this computer.");
+                let (result, detail) = match r.photo(PHOTO_WAIT).await {
+                    Photo::Received => ("pass", String::new()),
+                    Photo::Failed(reason) => ("fail", reason),
+                    Photo::Nothing => {
+                        let s = PHOTO_WAIT.as_secs();
+                        ("fail", format!("nothing arrived in {s} s"))
+                    }
+                    Photo::Stopped(status) => ("fail", format!("owly receive stopped ({status})")),
+                };
+                report.step("phone -> computer", result, detail, None);
+            }
+            None => {
+                let got = ask("Send a photo from the iPhone to this computer. Did it arrive?");
+                report.step("phone -> computer", got.result(), "", None);
+            }
+        }
     }
 
     if heard.is_some() && !matches!(path, Path_::None) {
@@ -799,6 +824,149 @@ impl Answer {
     }
 }
 
+/// The `owly receive` that takes the phone's photo, read through its JSON
+/// events (`docs/cli-json.md`). It accepts by itself, since `test-card` has
+/// stdin for its questions. Its stderr, which in JSON mode holds only what
+/// went wrong, goes to the terminal.
+struct Receiver {
+    child: Child,
+    events: mpsc::Receiver<Event>,
+}
+
+/// Why the receiver didn't say it was ready.
+#[derive(Debug)]
+enum NotReady {
+    /// Not yet, after the wait.
+    Late,
+    /// It stopped, with this exit status.
+    Stopped(String),
+}
+
+/// What came of the photo.
+#[derive(Debug, PartialEq, Eq)]
+enum Photo {
+    Received,
+    Failed(String),
+    Nothing,
+    /// The receiver stopped, with this exit status.
+    Stopped(String),
+}
+
+impl Receiver {
+    fn spawn(owly: &Path, dir: &Path) -> Option<Receiver> {
+        // NO_COLOR keeps colour codes out of its log lines.
+        Command::new(owly)
+            .args(["receive", "--json", "--accept", "--dir"])
+            .arg(dir)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()
+            .map(Receiver::new)
+    }
+
+    fn new(mut child: Child) -> Receiver {
+        Receiver {
+            events: events(child.stdout.take()),
+            child,
+        }
+    }
+
+    /// The next event before `deadline`: `Ok(None)` once it has stopped.
+    async fn next(&mut self, deadline: tokio::time::Instant) -> Result<Option<Event>, Elapsed> {
+        let event = tokio::time::timeout_at(deadline, self.events.recv()).await?;
+        if let Some(line) = event.as_ref().and_then(describe) {
+            println!("  owly receive: {}", clean(&line));
+        }
+        Ok(event)
+    }
+
+    async fn ready(&mut self, wait: Duration) -> Result<(), NotReady> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match self.next(deadline).await {
+                Ok(Some(Event::Ready)) => return Ok(()),
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(NotReady::Stopped(self.stopped().await)),
+                Err(_) => return Err(NotReady::Late),
+            }
+        }
+    }
+
+    /// Shows what the receiver gets until the first transfer ends, or
+    /// `wait` runs out. A withdrawn request isn't the end: the tester can
+    /// send again.
+    async fn photo(&mut self, wait: Duration) -> Photo {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match self.next(deadline).await {
+                Ok(Some(Event::Received { .. } | Event::Urls { .. })) => return Photo::Received,
+                Ok(Some(Event::Failed { reason, .. })) => return Photo::Failed(clean(&reason)),
+                Ok(Some(_)) => {}
+                Ok(None) => return Photo::Stopped(self.stopped().await),
+                Err(_) => return Photo::Nothing,
+            }
+        }
+    }
+
+    /// Its exit status, once its stdout has closed.
+    async fn stopped(&mut self) -> String {
+        let wait = Duration::from_secs(2);
+        match tokio::time::timeout(wait, self.child.wait()).await {
+            Ok(Ok(status)) => status.to_string(),
+            _ => "its output closed".into(),
+        }
+    }
+}
+
+/// Reads the receiver's events in the background. Lines that aren't an
+/// event this binary knows are skipped, as `docs/cli-json.md` asks of a
+/// reader.
+fn events(stdout: Option<ChildStdout>) -> mpsc::Receiver<Event> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let Some(stdout) = stdout else { return };
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(event) = serde_json::from_str(&line)
+                && tx.send(event).await.is_err()
+            {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// An event as `test-card` shows it, before `clean`.
+fn describe(event: &Event) -> Option<String> {
+    Some(match event {
+        Event::Ready => "ready".into(),
+        Event::Request { sender, items, .. } => format!("{sender} offers {}", items.join(", ")),
+        Event::Withdrawn { .. } => "the request was withdrawn".into(),
+        Event::Received { paths, .. } => {
+            let paths: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+            format!("received {}", paths.join(", "))
+        }
+        Event::Urls { urls, .. } => format!("got {}", urls.join(", ")),
+        Event::Failed { reason, .. } => format!("the transfer failed: {reason}"),
+        Event::Receiver { .. } => return None,
+    })
+}
+
+/// The sender's names, file names and links can hold control characters,
+/// which are escaped before they reach the terminal (SEC-4).
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| match c.is_control() {
+            true => c.escape_default().to_string(),
+            false => c.to_string(),
+        })
+        .collect()
+}
+
 fn prompt(q: &str) -> String {
     print!("{q}");
     let _ = std::io::stdout().flush();
@@ -981,5 +1149,104 @@ no answer yet for icmp_seq=5
         assert_eq!(crc, crc32(&png[12..29]));
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+    }
+
+    /// A receiver that prints `script`'s output as `owly receive --json`
+    /// would.
+    fn fake_receiver(script: &str) -> Receiver {
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Receiver::new(child)
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn the_photo_step_ends_when_the_file_arrives() {
+        // A line that isn't JSON and an event this binary doesn't know are
+        // skipped; a withdrawn request is waited past.
+        let mut r = fake_receiver(
+            r#"echo '{"event":"ready"}'
+            echo 'not json'
+            echo '{"event":"progress","id":1}'
+            echo '{"event":"request","id":1,"sender":"iPhone","items":["a.jpg"],"timeout":15}'
+            echo '{"event":"withdrawn","id":1}'
+            echo '{"event":"request","id":2,"sender":"iPhone","items":["a.jpg"],"timeout":15}'
+            echo '{"event":"received","id":2,"paths":["/tmp/owly-test-1/a.jpg"],"extra":true}'
+            sleep 30"#,
+        );
+        assert!(r.ready(WAIT).await.is_ok());
+        assert_eq!(r.photo(WAIT).await, Photo::Received);
+    }
+
+    #[tokio::test]
+    async fn a_link_counts_as_arriving() {
+        let mut r = fake_receiver(
+            r#"echo '{"event":"ready"}'
+            echo '{"event":"urls","id":1,"urls":["https://example.com/"]}'
+            sleep 30"#,
+        );
+        assert!(r.ready(WAIT).await.is_ok());
+        assert_eq!(r.photo(WAIT).await, Photo::Received);
+    }
+
+    #[tokio::test]
+    async fn a_failed_transfer_fails_the_step_with_its_reason() {
+        let mut r = fake_receiver(
+            r#"echo '{"event":"ready"}'
+            printf '%s\n' '{"event":"failed","id":1,"reason":"reset\u001b[2J"}'
+            sleep 30"#,
+        );
+        assert!(r.ready(WAIT).await.is_ok());
+        assert_eq!(r.photo(WAIT).await, Photo::Failed("reset\\u{1b}[2J".into()));
+    }
+
+    #[tokio::test]
+    async fn nothing_arriving_ends_the_step_after_the_wait() {
+        let mut r = fake_receiver(r#"echo '{"event":"ready"}'; sleep 30"#);
+        assert!(r.ready(WAIT).await.is_ok());
+        assert_eq!(r.photo(Duration::from_millis(200)).await, Photo::Nothing);
+        let mut quiet = fake_receiver("sleep 30");
+        let late = quiet.ready(Duration::from_millis(200)).await;
+        assert!(matches!(late, Err(NotReady::Late)));
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_stops_ends_the_wait() {
+        let mut r = fake_receiver("exit 3");
+        let Err(NotReady::Stopped(status)) = r.ready(WAIT).await else {
+            panic!("it said it was ready");
+        };
+        assert_eq!(status, "exit status: 3");
+        let mut r = fake_receiver(r#"echo '{"event":"ready"}'; exit 1"#);
+        assert!(r.ready(WAIT).await.is_ok());
+        assert_eq!(r.photo(WAIT).await, Photo::Stopped("exit status: 1".into()));
+    }
+
+    #[test]
+    fn events_are_shown_with_control_characters_escaped() {
+        let request = Event::Request {
+            id: 1,
+            sender: "iPhone\x1b]0;x\x07".into(),
+            items: vec!["a.jpg".into(), "b\r.jpg".into()],
+            timeout: 15,
+        };
+        assert_eq!(
+            clean(&describe(&request).unwrap()),
+            "iPhone\\u{1b}]0;x\\u{7} offers a.jpg, b\\r.jpg"
+        );
+        let received = Event::Received {
+            id: 1,
+            paths: vec!["/tmp/owly-test-1/a\x1b[2J.jpg".into()],
+        };
+        assert_eq!(
+            clean(&describe(&received).unwrap()),
+            "received /tmp/owly-test-1/a\\u{1b}[2J.jpg"
+        );
     }
 }
