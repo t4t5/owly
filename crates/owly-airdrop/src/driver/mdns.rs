@@ -4,7 +4,7 @@
 
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
@@ -23,16 +23,15 @@ pub struct Mdns {
 }
 
 /// A registered service. Dropping it asks the responder to stop; call
-/// [`Registration::withdraw`] to send the goodbye before exiting, or the
-/// records stay in peers' caches and they list a new device on every restart
-/// (issue #125).
+/// [`Registration::withdraw`] to wait for the goodbye before exiting, so
+/// peers don't keep stale records in their caches.
 pub struct Registration {
     stop: Option<oneshot::Sender<()>>,
     withdrawn: oneshot::Receiver<io::Result<()>>,
 }
 
 impl Registration {
-    /// Withdraw the records and wait for the socket to accept the goodbye.
+    /// Withdraw the records and wait for the goodbye to be sent.
     pub async fn withdraw(mut self) -> io::Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -155,9 +154,25 @@ impl Mdns {
                 }
             }
         }
-        // Withdraw the records (RFC 6762 §10.1).
-        let result = socket.send_to(&service.goodbye(), group).await;
-        let _ = withdrawn.send(result.map(|_| ()));
+        // Withdraw the records (RFC 6762 §10.1). When the radio asks for
+        // bursts, send one burst of goodbyes so a peer that only visits this
+        // channel in some slots still hears it (MDNS-7).
+        let goodbye = service.goodbye();
+        let (copies, interval) = match self.burst {
+            Some(burst) => (burst.count.max(1), burst.interval),
+            None => (1, Duration::ZERO),
+        };
+        let mut result = Ok(());
+        for i in 0..copies {
+            if i > 0 {
+                sleep(interval).await;
+            }
+            if let Err(e) = socket.send_to(&goodbye, group).await {
+                result = Err(e);
+                break;
+            }
+        }
+        let _ = withdrawn.send(result);
     }
 
     async fn browse_loop(

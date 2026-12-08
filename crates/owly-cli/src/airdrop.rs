@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -370,33 +370,20 @@ fn random_service_id() -> io::Result<String> {
     Ok(mdns::service_id(bytes))
 }
 
-/// Keep the same published receiver identity across restarts (issue #125).
-fn receiver_service_id(state: &Path) -> io::Result<String> {
-    let path = state.join("receiver-id");
-    let read_id = || -> io::Result<String> {
-        let id = std::fs::read(&path)?.try_into().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "receiver-id must contain six bytes",
-            )
-        })?;
-        Ok(mdns::service_id(id))
-    };
-    match read_id() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        result => return result,
+/// Stable receiver service ID derived from the interface's link-local address,
+/// so restarting `owly receive` on the same link reuses the same instance
+/// instead of stacking duplicates on Apple peers (#125).
+///
+/// For a modified EUI-64 address (`fe80::XXYY:ZZff:feAA:BBCC`), this recovers
+/// the 6-byte interface MAC; otherwise it takes 6 bytes of the interface
+/// identifier.
+fn interface_service_id(addr: Ipv6Addr) -> String {
+    let o = addr.octets();
+    let mut id = [o[8], o[9], o[10], o[13], o[14], o[15]];
+    if o[11] == 0xff && o[12] == 0xfe {
+        id[0] ^= 0x02;
     }
-
-    let mut id = [0; 6];
-    getrandom::fill(&mut id).map_err(|e| io::Error::other(e.to_string()))?;
-    std::fs::create_dir_all(state)?;
-    let mut file = tempfile::NamedTempFile::new_in(state)?;
-    std::io::Write::write_all(&mut file, &id)?;
-    match file.persist_noclobber(path.as_path()) {
-        Ok(_) => Ok(mdns::service_id(id)),
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => read_id(),
-        Err(e) => Err(e.error),
-    }
+    mdns::service_id(id)
 }
 
 /// BLE-5: a fresh tag per advert.
@@ -692,10 +679,10 @@ async fn run_receiver(
     let (receiver, mut events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
     tokio::spawn(receiver.run());
 
+    let service_id = interface_service_id(iface.addr);
     let registration = if no_mdns {
         None
     } else {
-        let service_id = receiver_service_id(&state)?;
         let service = Service {
             instance: service_id.clone(),
             host: format!("owly-{service_id}"),
@@ -703,7 +690,6 @@ async fn run_receiver(
             addr: iface.addr,
             flags,
         };
-        eprintln!("mDNS instance {service_id}");
         Some(
             Mdns::new(iface.index)
                 .with_burst(burst)
@@ -712,15 +698,17 @@ async fn run_receiver(
         )
     };
     eprintln!(
-        "receiving as {name:?} on [{}]:{port}, flags {flags:#x}",
+        "receiving as {name:?} ({service_id}) on [{}]:{port}, flags {flags:#x}",
         iface.addr
     );
 
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
             _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
         };
         let Some(event) = event else {
             break;
@@ -782,13 +770,9 @@ async fn run_receiver(
     // goodbye goes out, leaving stale records on Apple peers (#125).
     if let Some(registration) = registration {
         match tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await {
-            Ok(result) => result?,
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "mDNS withdrawal timed out",
-                ));
-            }
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("mDNS withdrawal failed: {e}"),
+            Err(_) => eprintln!("mDNS withdrawal timed out"),
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -799,50 +783,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_receiver_keeps_its_identity_across_restarts() {
-        let state = tempfile::tempdir().unwrap();
-        let first = receiver_service_id(state.path()).unwrap();
-        assert_eq!(first.len(), 12, "a service id is 12 hex digits");
-        assert_eq!(
-            receiver_service_id(state.path()).unwrap(),
-            first,
-            "a restart reuses the published instance"
-        );
-        let other = tempfile::tempdir().unwrap();
-        assert_ne!(
-            receiver_service_id(other.path()).unwrap(),
-            first,
-            "different state directories are different receivers"
-        );
-    }
+    fn receiver_service_id_comes_from_interface_address() {
+        let mac = MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        let id = interface_service_id(mac.link_local());
+        assert_eq!(id, "aabbccddee01");
+        assert_eq!(interface_service_id(mac.link_local()), id);
 
-    #[test]
-    fn concurrent_receivers_use_the_same_persisted_id() {
-        let state = tempfile::tempdir().unwrap();
-        let start = std::sync::Barrier::new(8);
-        std::thread::scope(|scope| {
-            let receivers: Vec<_> = (0..8)
-                .map(|_| {
-                    scope.spawn(|| {
-                        start.wait();
-                        receiver_service_id(state.path()).unwrap()
-                    })
-                })
-                .collect();
-            let ids: Vec<_> = receivers.into_iter().map(|r| r.join().unwrap()).collect();
-            let persisted = receiver_service_id(state.path()).unwrap();
-            assert!(ids.iter().all(|id| id == &persisted));
-        });
-    }
+        let other = MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]);
+        assert_ne!(interface_service_id(other.link_local()), id);
 
-    #[test]
-    fn malformed_receiver_id_is_preserved() {
-        let state = tempfile::tempdir().unwrap();
-        let path = state.path().join("receiver-id");
-        std::fs::write(&path, b"short").unwrap();
-        let error = receiver_service_id(state.path()).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(std::fs::read(path).unwrap(), b"short");
+        let plain: Ipv6Addr = "fe80::1".parse().unwrap();
+        assert_eq!(interface_service_id(plain), "000000000001");
     }
 
     #[test]
