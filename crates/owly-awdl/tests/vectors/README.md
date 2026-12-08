@@ -1,5 +1,7 @@
 # C-OWL frame vectors
 
+Two AWDL action frames recorded from C-OWL. The tests that read them check that owly-awdl agrees with OWL on these frames: it decodes the TLVs OWL wrote, and a node takes their sender as a peer. They don't show agreement with Apple devices. Frames from those are in `tests/captures/`.
+
 - `psf_owl.bin` (262 bytes): raw radiotap-stripped 802.11 AWDL Action frame (PSF) captured from C-OWL running on channel 6 (`02:00:00:00:01:00`, election metric 60, version `0x34`, country `X0`).
 - `mif_owl.bin` (304 bytes): raw radiotap-stripped 802.11 AWDL Action frame (MIF) from the same C-OWL run (`02:00:00:00:01:00`, channel 6, election metric 60, version `0x34`, country `X0`), with the 24-byte ARPA hostname anonymized in-place to `x`s (`xxxxxxxxxxxxxxxxxxxxxxxx`) to preserve frame and TLV lengths.
 

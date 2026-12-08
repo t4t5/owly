@@ -12,9 +12,11 @@ const OWL_MAC: MacAddr = MacAddr([0x02, 0x00, 0x00, 0x00, 0x01, 0x00]);
 const PSF_OWL: &[u8] = include_bytes!("vectors/psf_owl.bin");
 const MIF_OWL: &[u8] = include_bytes!("vectors/mif_owl.bin");
 
+// The frames are OWL's, so this checks agreement with OWL. Frames from Apple
+// devices are in `tests/captures/`.
 // spec: AWDL-6, AWDL-17
 #[test]
-fn golden_owl_vectors_decode_to_expected_tlvs_and_feed_node() {
+fn frames_from_c_owl_decode_and_their_sender_becomes_a_valid_peer() {
     for (name, bytes, expected_subtype) in [
         ("psf_owl", PSF_OWL, subtype::PSF),
         ("mif_owl", MIF_OWL, subtype::MIF),
@@ -124,6 +126,7 @@ fn golden_owl_vectors_decode_to_expected_tlvs_and_feed_node() {
     assert!(node.peer(OWL_MAC).is_some_and(|p| p.valid));
 }
 
+// The padding is added here: the recorded MIF ends at its last TLV.
 // spec: AWDL-5
 #[test]
 fn mif_owl_accepts_short_zero_padding_and_rejects_nonzero_tail() {
