@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
 use owly_airdrop::proto::messages::Offer;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use zbus::zvariant::Value;
 
@@ -15,6 +15,10 @@ const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long a call may go unanswered once nothing is gained by waiting: a
 /// daemon that hangs is given up on, and said so only in the debug log.
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many result notifications may wait for the daemon. With that many
+/// waiting it has stopped answering, and further ones are dropped.
+const INFO_QUEUE: usize = 16;
 
 #[zbus::proxy(
     interface = "org.freedesktop.Notifications",
@@ -50,6 +54,14 @@ trait Notifications {
 pub(crate) struct Notifier {
     proxy: NotificationsProxy<'static>,
     body_markup: bool,
+    infos: mpsc::Sender<Info>,
+}
+
+/// A notification with nothing to answer: a transfer's result.
+struct Info {
+    summary: String,
+    body: String,
+    timeout: Duration,
 }
 
 /// An Accept/Decline notification, shown and watched by a task of its own.
@@ -69,26 +81,42 @@ impl Notifier {
             .await
             .map(|caps| caps.iter().any(|c| c == "body-markup"))
             .unwrap_or(false);
-        Ok(Self { proxy, body_markup })
+        let (infos, queue) = mpsc::channel(INFO_QUEUE);
+        let sender = proxy.clone();
+        tokio::spawn(send_infos(queue, move |info: Info| {
+            let proxy = sender.clone();
+            async move {
+                let timeout_ms = i32::try_from(info.timeout.as_millis()).unwrap_or(i32::MAX);
+                proxy
+                    .notify(
+                        "owly",
+                        0,
+                        "network-wireless",
+                        &info.summary,
+                        &info.body,
+                        &[],
+                        HashMap::new(),
+                        timeout_ms,
+                    )
+                    .await
+            }
+        }));
+        Ok(Self {
+            proxy,
+            body_markup,
+            infos,
+        })
     }
 
-    pub(crate) async fn notify_info(&self, summary: &str, body: &str, timeout: Duration) {
-        let summary = sanitize_text(summary, 120);
-        let body = format_body(&sanitize_text(body, 300), self.body_markup);
-        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        let _ = self
-            .proxy
-            .notify(
-                "owly",
-                0,
-                "network-wireless",
-                &summary,
-                &body,
-                &[],
-                HashMap::new(),
-                timeout_ms,
-            )
-            .await;
+    /// Queues a notification and returns at once: a task sends them, so a
+    /// daemon that's slow or hangs holds up nothing here.
+    pub(crate) fn notify_info(&self, summary: &str, body: &str, timeout: Duration) {
+        let info = Info {
+            summary: sanitize_text(summary, 120),
+            body: format_body(&sanitize_text(body, 300), self.body_markup),
+            timeout,
+        };
+        queue_info(&self.infos, info);
     }
 
     /// Asks for an Accept/Decline notification that expires at `deadline`,
@@ -145,6 +173,24 @@ async fn bounded<T>(what: &str, call: impl Future<Output = zbus::Result<T>>) -> 
             tracing::debug!("{what}: no reply in {CALL_TIMEOUT:?}");
             None
         }
+    }
+}
+
+fn queue_info(infos: &mpsc::Sender<Info>, info: Info) {
+    if infos.try_send(info).is_err() {
+        tracing::debug!("notification dropped: {INFO_QUEUE} are waiting for the daemon");
+    }
+}
+
+/// Sends the queued notifications one at a time, so that they're shown in
+/// the order they were queued in, giving up on each after `CALL_TIMEOUT`.
+async fn send_infos<F, Fut>(mut queue: mpsc::Receiver<Info>, send: F)
+where
+    F: Fn(Info) -> Fut,
+    Fut: Future<Output = zbus::Result<u32>>,
+{
+    while let Some(info) = queue.recv().await {
+        bounded("Notify", send(info)).await;
     }
 }
 
@@ -505,6 +551,61 @@ mod tests {
             format_body(text, true),
             "Alice&apos;s &amp; Bob&apos;s &lt;a href=&quot;https://evil.example&quot;&gt;link&lt;/a&gt;"
         );
+    }
+
+    fn info(summary: &str) -> Info {
+        Info {
+            summary: summary.into(),
+            body: String::new(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// A daemon that hangs on one Notify loses that notification alone: the
+    /// ones queued behind it are sent after `CALL_TIMEOUT`, in order.
+    #[tokio::test(start_paused = true)]
+    async fn a_notify_that_hangs_holds_up_the_queue_for_the_call_timeout_only() {
+        let (infos, queue) = mpsc::channel(INFO_QUEUE);
+        let (sent, mut shown) = mpsc::unbounded_channel();
+        tokio::spawn(send_infos(queue, move |info: Info| {
+            let sent = sent.clone();
+            async move {
+                if info.summary == "hangs" {
+                    std::future::pending::<()>().await;
+                }
+                sent.send(info.summary).unwrap();
+                Ok(1)
+            }
+        }));
+        let start = Instant::now();
+        for summary in ["first", "hangs", "third", "fourth"] {
+            queue_info(&infos, info(summary));
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        assert_eq!(shown.recv().await.unwrap(), "first");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(shown.recv().await.unwrap(), "third");
+        assert_eq!(start.elapsed(), CALL_TIMEOUT);
+        assert_eq!(shown.recv().await.unwrap(), "fourth");
+        assert_eq!(start.elapsed(), CALL_TIMEOUT);
+    }
+
+    /// With nothing taking them off the queue, notifications past its length
+    /// are dropped, and queueing never waits.
+    #[test]
+    fn a_full_queue_drops_notifications() {
+        let (infos, mut queue) = mpsc::channel(INFO_QUEUE);
+        for n in 0..INFO_QUEUE + 5 {
+            queue_info(&infos, info(&n.to_string()));
+        }
+        drop(infos);
+        let mut waiting = Vec::new();
+        while let Some(info) = queue.blocking_recv() {
+            waiting.push(info.summary);
+        }
+        let kept: Vec<String> = (0..INFO_QUEUE).map(|n| n.to_string()).collect();
+        assert_eq!(waiting, kept);
     }
 
     struct VecStream<T> {

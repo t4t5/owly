@@ -860,8 +860,7 @@ async fn run_receiver(
                 }
                 if let Some(n) = &notifier {
                     let first = urls.first().map_or("", String::as_str);
-                    n.notify_info("AirDrop link received", first, Duration::from_secs(5))
-                        .await;
+                    n.notify_info("AirDrop link received", first, Duration::from_secs(5));
                 }
             }
             ReceiverEvent::Received { paths, .. } => {
@@ -870,8 +869,7 @@ async fn run_receiver(
                 }
                 if let Some(n) = &notifier {
                     let body = crate::notify::format_received_summary(&paths);
-                    n.notify_info("AirDrop received", &body, Duration::from_secs(5))
-                        .await;
+                    n.notify_info("AirDrop received", &body, Duration::from_secs(5));
                 }
             }
             ReceiverEvent::Failed { reason, .. } => {
@@ -881,8 +879,7 @@ async fn run_receiver(
                         "AirDrop failed",
                         &sanitize_text(&reason, 200),
                         Duration::from_secs(5),
-                    )
-                    .await;
+                    );
                 }
             }
         }
