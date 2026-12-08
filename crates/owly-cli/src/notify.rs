@@ -802,4 +802,406 @@ mod tests {
         );
         assert!(closed_done);
     }
+    // From here on, the calls and signals themselves: this module over a
+    // session bus, with a notification daemon that does as each test says.
+
+    const DAEMON: &str = "org.freedesktop.Notifications";
+    const DAEMON_PATH: &str = "/org/freedesktop/Notifications";
+
+    /// A session bus of this test's own: a `dbus-daemon` with no services
+    /// to start, so that nothing here reaches the desktop's bus or its
+    /// notification daemon.
+    struct PrivateBus {
+        daemon: std::process::Child,
+        address: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl PrivateBus {
+        /// `None` where there's no `dbus-daemon` to run: the test passes,
+        /// having tested nothing.
+        fn start() -> Option<Self> {
+            use std::io::BufRead;
+
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("bus.conf");
+            std::fs::write(
+                &config,
+                format!(
+                    r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+                    dir.path().join("bus").display()
+                ),
+            )
+            .unwrap();
+            let mut daemon = match std::process::Command::new("dbus-daemon")
+                .arg("--nofork")
+                .arg("--print-address")
+                .arg(format!("--config-file={}", config.display()))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(daemon) => daemon,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("skipped: no dbus-daemon to run");
+                    return None;
+                }
+                Err(e) => panic!("dbus-daemon: {e}"),
+            };
+            // The address is printed once the bus listens.
+            let mut address = String::new();
+            std::io::BufReader::new(daemon.stdout.take().unwrap())
+                .read_line(&mut address)
+                .unwrap();
+            assert!(address.starts_with("unix:path="), "{address:?}");
+            Some(Self {
+                daemon,
+                address: address.trim().into(),
+                _dir: dir,
+            })
+        }
+
+        fn connect(&self) -> impl Future<Output = zbus::Result<zbus::Connection>> + use<> {
+            let address = self.address.clone();
+            async move {
+                zbus::connection::Builder::address(address.as_str())?
+                    .build()
+                    .await
+            }
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    /// What the notification daemon was asked for.
+    #[derive(Debug, PartialEq)]
+    enum Asked {
+        Notify {
+            id: u32,
+            summary: String,
+            body: String,
+            actions: Vec<String>,
+            expire_timeout: i32,
+        },
+        Close(u32),
+    }
+
+    /// The daemon's side of `org.freedesktop.Notifications`.
+    struct FakeDaemon {
+        capabilities: &'static [&'static str],
+        asked: mpsc::UnboundedSender<Asked>,
+        last_id: std::sync::atomic::AtomicU32,
+        /// While true, Notify is taken but not answered.
+        hold: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl FakeDaemon {
+        fn get_capabilities(&self) -> Vec<String> {
+            self.capabilities.iter().map(|c| c.to_string()).collect()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn notify(
+            &self,
+            _app_name: String,
+            _replaces_id: u32,
+            _app_icon: String,
+            summary: String,
+            body: String,
+            actions: Vec<String>,
+            _hints: HashMap<String, zbus::zvariant::OwnedValue>,
+            expire_timeout: i32,
+        ) -> u32 {
+            let id = 1 + self
+                .last_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.asked.send(Asked::Notify {
+                id,
+                summary,
+                body,
+                actions,
+                expire_timeout,
+            });
+            let _ = self.hold.clone().wait_for(|hold| !hold).await;
+            id
+        }
+
+        fn close_notification(&self, id: u32) {
+            let _ = self.asked.send(Asked::Close(id));
+        }
+    }
+
+    /// A private bus with a fake daemon on it and a `Notifier` connected to
+    /// it.
+    struct Desk {
+        notifier: Notifier,
+        daemon: zbus::Connection,
+        asked: mpsc::UnboundedReceiver<Asked>,
+        hold: tokio::sync::watch::Sender<bool>,
+        _bus: PrivateBus,
+    }
+
+    impl Desk {
+        async fn with(capabilities: &'static [&'static str]) -> Option<Self> {
+            let bus = PrivateBus::start()?;
+            let (asked_tx, asked) = mpsc::unbounded_channel();
+            let (hold, held) = tokio::sync::watch::channel(false);
+            let daemon = zbus::connection::Builder::address(bus.address.as_str())
+                .unwrap()
+                .name(DAEMON)
+                .unwrap()
+                .serve_at(
+                    DAEMON_PATH,
+                    FakeDaemon {
+                        capabilities,
+                        asked: asked_tx,
+                        last_id: 0.into(),
+                        hold: held,
+                    },
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let notifier = Notifier::connect_on(bus.connect()).await.unwrap();
+            Some(Self {
+                notifier,
+                daemon,
+                asked,
+                hold,
+                _bus: bus,
+            })
+        }
+
+        /// A prompt for a link from `sender`, and its notification's id
+        /// once the daemon has been asked for it.
+        async fn prompt(&mut self, sender: &str) -> (Toast, u32) {
+            let offer = Offer::Urls(vec!["https://example.com/".into()]);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let toast = self.notifier.prompt(sender, "iPhone16,2", &offer, deadline);
+            match self.asked().await {
+                Asked::Notify { id, .. } => (toast, id),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// What the daemon is asked next. A test that waits for something
+        /// that never comes fails here, not by hanging.
+        async fn asked(&mut self) -> Asked {
+            tokio::time::timeout(Duration::from_secs(10), self.asked.recv())
+                .await
+                .expect("the daemon was asked for nothing")
+                .unwrap()
+        }
+
+        async fn action_invoked(&self, id: u32, key: &str) {
+            self.daemon
+                .emit_signal(
+                    None::<&str>,
+                    DAEMON_PATH,
+                    DAEMON,
+                    "ActionInvoked",
+                    &(id, key),
+                )
+                .await
+                .unwrap();
+        }
+
+        /// `reason`: 1 expired, 2 dismissed by the user, 3 CloseNotification.
+        async fn notification_closed(&self, id: u32, reason: u32) {
+            self.daemon
+                .emit_signal(
+                    None::<&str>,
+                    DAEMON_PATH,
+                    DAEMON,
+                    "NotificationClosed",
+                    &(id, reason),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    const ALL: &[&str] = &["actions", "body", "body-markup"];
+
+    #[tokio::test]
+    async fn a_button_answers_whichever_side_of_the_close_its_signal_is() {
+        let Some(mut desk) = Desk::with(ALL).await else {
+            return;
+        };
+
+        // ActionInvoked, then NotificationClosed. The notification isn't
+        // known to be closed yet when the answer is in, so it's closed.
+        let (mut toast, id) = desk.prompt("Jane").await;
+        desk.action_invoked(id, "accept").await;
+        desk.notification_closed(id, 2).await;
+        assert_eq!(toast.answer().await, Some(true));
+        assert_eq!(desk.asked().await, Asked::Close(id));
+
+        // NotificationClosed, then ActionInvoked. The two are on streams
+        // of their own, so either may be read first.
+        let (mut toast, id) = desk.prompt("Jane").await;
+        desk.notification_closed(id, 2).await;
+        desk.action_invoked(id, "decline").await;
+        assert_eq!(toast.answer().await, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_notification_that_closes_unanswered_answers_nothing() {
+        let Some(mut desk) = Desk::with(ALL).await else {
+            return;
+        };
+        let (mut toast, id) = desk.prompt("Jane").await;
+
+        // Other applications' notifications, and a click on the body.
+        desk.action_invoked(id + 7, "accept").await;
+        desk.notification_closed(id + 7, 2).await;
+        desk.action_invoked(id, "default").await;
+        let waited = tokio::time::timeout(Duration::from_millis(300), toast.answer()).await;
+        assert!(waited.is_err(), "{waited:?}");
+
+        // Expired.
+        desk.notification_closed(id, 1).await;
+        assert_eq!(toast.answer().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_answer_elsewhere_closes_the_notification() {
+        let Some(mut desk) = Desk::with(ALL).await else {
+            return;
+        };
+        let (toast, id) = desk.prompt("Jane").await;
+        drop(toast);
+        assert_eq!(desk.asked().await, Asked::Close(id));
+
+        // Also when Notify's reply, with the id, comes after the answer.
+        desk.hold.send(true).unwrap();
+        let (toast, id) = desk.prompt("Jane").await;
+        drop(toast);
+        desk.hold.send(false).unwrap();
+        assert_eq!(desk.asked().await, Asked::Close(id));
+    }
+
+    /// SEC-4: the sender's text is escaped for a daemon that reads bodies as
+    /// markup and for no other, and summaries, which are plain text, never.
+    #[tokio::test]
+    async fn bodies_are_escaped_for_a_daemon_with_body_markup_only() {
+        let sender = "<b>Eve</b> & co";
+        for (capabilities, escaped) in [(ALL, true), (&["body"][..], false)] {
+            let Some(mut desk) = Desk::with(capabilities).await else {
+                return;
+            };
+            let offer = Offer::Urls(vec!["https://example.com/?a=1&b=2".into()]);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let _toast = desk.notifier.prompt(sender, "", &offer, deadline);
+            let Asked::Notify {
+                summary,
+                body,
+                actions,
+                expire_timeout,
+                ..
+            } = desk.asked().await
+            else {
+                panic!("no Notify");
+            };
+            assert_eq!(summary, "AirDrop from <b>Eve</b> & co");
+            assert_eq!(
+                body,
+                if escaped {
+                    "&lt;b&gt;Eve&lt;/b&gt; &amp; co: link: https://example.com/?a=1&amp;b=2"
+                } else {
+                    "<b>Eve</b> & co: link: https://example.com/?a=1&b=2"
+                }
+            );
+            // A daemon without "actions" is free to ignore them, and its
+            // notification still says who is sending what.
+            assert_eq!(actions, ["accept", "Accept", "decline", "Decline"]);
+            // What's left of the 15 s.
+            assert!(
+                (14_000..=15_000).contains(&expire_timeout),
+                "{expire_timeout}"
+            );
+
+            desk.notifier
+                .notify_info("AirDrop failed", "<i>why</i>", Duration::from_secs(5));
+            let Asked::Notify {
+                summary,
+                body,
+                actions,
+                expire_timeout,
+                ..
+            } = desk.asked().await
+            else {
+                panic!("no Notify");
+            };
+            assert_eq!(summary, "AirDrop failed");
+            assert_eq!(
+                body,
+                if escaped {
+                    "&lt;i&gt;why&lt;/i&gt;"
+                } else {
+                    "<i>why</i>"
+                }
+            );
+            assert!(actions.is_empty());
+            assert_eq!(expire_timeout, 5000);
+        }
+    }
+
+    /// A daemon that takes Notify and never answers: nothing waits for it,
+    /// the prompt gets no answer from it, and the notifications behind the
+    /// one it hung on are sent once that one is given up on.
+    #[tokio::test]
+    async fn a_daemon_that_never_answers_notify_holds_nothing_up() {
+        let Some(mut desk) = Desk::with(ALL).await else {
+            return;
+        };
+        desk.hold.send(true).unwrap();
+
+        let (mut toast, _) = desk.prompt("Jane").await;
+        let waited = tokio::time::timeout(Duration::from_millis(300), toast.answer()).await;
+        assert!(waited.is_err(), "{waited:?}");
+        drop(toast);
+
+        let start = Instant::now();
+        for summary in ["first", "second"] {
+            desk.notifier
+                .notify_info(summary, "", Duration::from_secs(5));
+        }
+        for expected in ["first", "second"] {
+            let Asked::Notify { summary, .. } = desk.asked().await else {
+                panic!("no Notify");
+            };
+            assert_eq!(summary, expected);
+        }
+        assert!(start.elapsed() >= CALL_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn connecting_fails_where_there_is_no_daemon() {
+        let Some(bus) = PrivateBus::start() else {
+            return;
+        };
+        let Err(e) = Notifier::connect_on(bus.connect()).await else {
+            panic!("connected to nothing");
+        };
+        assert!(e.starts_with("org.freedesktop.Notifications: "), "{e}");
+    }
 }
