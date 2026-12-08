@@ -505,62 +505,91 @@ fn airdrop_receiver(sta: &str, run: &Path, rt: &tokio::runtime::Runtime) {
     let mut backend = Injection::new(Arc::new(System), settings(sta, "exclusive", run));
     rt.block_on(async {
         let link = backend.up().await.unwrap();
-        let identity = Identity::generate().unwrap();
-        let options = Options::new(
-            ReceiverConfig::new(AIRDROP_RECEIVER_NAME),
-            dest.path().to_path_buf(),
-        );
-        let addr = SocketAddrV6::new(link.addr, 0, 0, link.index);
-        let (receiver, mut events) = Receiver::bind(addr, &identity, options).await.unwrap();
-        let port = receiver.local_addr().unwrap().port();
-        tokio::spawn(receiver.run());
+        // What fails while the radio is up is kept, naming the step, and
+        // reported once the radio is down again.
+        let received = async {
+            let identity = Identity::generate()
+                .map_err(|e| format!("{sta} couldn't make a TLS identity: {e}"))?;
+            let options = Options::new(
+                ReceiverConfig::new(AIRDROP_RECEIVER_NAME),
+                dest.path().to_path_buf(),
+            );
+            let addr = SocketAddrV6::new(link.addr, 0, 0, link.index);
+            let (receiver, mut events) = Receiver::bind(addr, &identity, options)
+                .await
+                .map_err(|e| format!("{sta} couldn't bind the AirDrop receiver: {e}"))?;
+            let port = receiver
+                .local_addr()
+                .map_err(|e| format!("{sta} AirDrop receiver has no address: {e}"))?
+                .port();
+            tokio::spawn(receiver.run());
 
-        let burst = link.announce.map(|a| Burst {
-            count: a.count,
-            interval: a.interval,
-            pause: a.pause,
-        });
-        let reg = Mdns::new(link.index)
-            .with_burst(burst)
-            .register(Service {
-                instance: AIRDROP_INSTANCE.into(),
-                host: "hwsim-rx".into(),
-                port,
-                addr: link.addr,
-                flags: RECEIVER_FLAGS,
+            let burst = link.announce.map(|a| Burst {
+                count: a.count,
+                interval: a.interval,
+                pause: a.pause,
+            });
+            let reg = Mdns::new(link.index)
+                .with_burst(burst)
+                .register(Service {
+                    instance: AIRDROP_INSTANCE.into(),
+                    host: "hwsim-rx".into(),
+                    port,
+                    addr: link.addr,
+                    flags: RECEIVER_FLAGS,
+                })
+                .await
+                .map_err(|e| format!("{sta} couldn't register the AirDrop service: {e}"))?;
+
+            let received = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match events.recv().await {
+                        Some(ReceiverEvent::Request(req)) => req.accept(),
+                        Some(ReceiverEvent::Received { paths, .. }) => {
+                            let [path] = paths.as_slice() else {
+                                return Err(format!("{sta} received {paths:?}, not one file"));
+                            };
+                            return match std::fs::read(path) {
+                                Ok(data) if data == AIRDROP_PAYLOAD => Ok(()),
+                                Ok(data) => Err(format!(
+                                    "{sta} received {} bytes that aren't the payload",
+                                    data.len()
+                                )),
+                                Err(e) => Err(format!("{sta} couldn't read {path:?}: {e}")),
+                            };
+                        }
+                        Some(ReceiverEvent::Failed { reason, .. }) => {
+                            return Err(format!("{sta} AirDrop receiver failed: {reason}"));
+                        }
+                        Some(
+                            ReceiverEvent::Discovered { .. }
+                            | ReceiverEvent::Withdrawn { .. }
+                            | ReceiverEvent::Urls { .. },
+                        ) => {}
+                        None => {
+                            return Err(format!("{sta} AirDrop receiver event channel closed"));
+                        }
+                    }
+                }
             })
             .await
-            .unwrap();
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "{sta} timed out waiting for AirDrop upload over hwsim"
+                ))
+            });
 
-        let received = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                match events.recv().await {
-                    Some(ReceiverEvent::Request(req)) => req.accept(),
-                    Some(ReceiverEvent::Received { paths, .. }) => {
-                        assert_eq!(paths.len(), 1);
-                        assert_eq!(std::fs::read(&paths[0]).unwrap(), AIRDROP_PAYLOAD);
-                        break;
-                    }
-                    Some(ReceiverEvent::Failed { reason, .. }) => {
-                        panic!("{sta} AirDrop receiver failed: {reason}");
-                    }
-                    Some(
-                        ReceiverEvent::Discovered { .. }
-                        | ReceiverEvent::Withdrawn { .. }
-                        | ReceiverEvent::Urls { .. },
-                    ) => {}
-                    None => panic!("{sta} AirDrop receiver event channel closed"),
-                }
-            }
-        })
+            // Keep the socket alive briefly so the sender reads the final HTTP 200.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(reg);
+            drop(events);
+            received
+        }
         .await;
-
-        // Keep the socket alive briefly so the sender reads the final HTTP 200.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        drop(reg);
-        drop(events);
         backend.down().await.unwrap();
-        received.expect("timed out waiting for AirDrop upload over hwsim");
+        if let Err(why) = received {
+            panic!("{why}");
+        }
     });
 }
 
@@ -574,14 +603,21 @@ fn airdrop_sender(sta: &str, run: &Path, rt: &tokio::runtime::Runtime) {
     let mut backend = Injection::new(Arc::new(System), settings(sta, "exclusive", run));
     rt.block_on(async {
         let link = backend.up().await.unwrap();
-        let mut peers = link.peers.clone();
-        let heard =
-            tokio::time::timeout(Duration::from_secs(30), peers.wait_for(|p| !p.is_empty()))
+        // What fails while the radio is up is kept, naming the step, and
+        // reported once the radio is down again.
+        let sent = async {
+            let mut peers = link.peers.clone();
+            let heard =
+                tokio::time::timeout(Duration::from_secs(30), peers.wait_for(|p| !p.is_empty()))
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+            if !heard {
+                return Err(format!("{sta} heard no AWDL peer in 30 s"));
+            }
+            let mut browse = Mdns::new(link.index)
+                .browse()
                 .await
-                .is_ok_and(|r| r.is_ok());
-
-        let svc = if heard {
-            let mut browse = Mdns::new(link.index).browse().await.unwrap();
+                .map_err(|e| format!("{sta} couldn't browse mDNS on awdl0: {e}"))?;
             let found = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     match browse.events.recv().await {
@@ -597,33 +633,26 @@ fn airdrop_sender(sta: &str, run: &Path, rt: &tokio::runtime::Runtime) {
             .ok()
             .flatten();
             drop(browse);
-            found
-        } else {
-            None
-        };
-
-        let result = match svc {
-            Some(svc) => {
-                let target = SocketAddrV6::new(svc.addr, svc.port, 0, link.index);
-                let sender =
-                    Sender::new(SenderConfig::new("Hwsim Sender", "f6e5d4c3b2a1")).unwrap();
-                let disc = sender.discover(target).await.unwrap();
-                let outcome = sender
-                    .send(target, &Payload::Files(vec![file_path]), svc.flags, None)
-                    .await
-                    .unwrap();
-                Ok((disc, outcome))
-            }
-            None => Err(heard),
-        };
+            let svc = found.ok_or_else(|| {
+                format!("{sta} never found mDNS AirDrop service {AIRDROP_INSTANCE} in 30 s")
+            })?;
+            let target = SocketAddrV6::new(svc.addr, svc.port, 0, link.index);
+            let sender = Sender::new(SenderConfig::new("Hwsim Sender", "f6e5d4c3b2a1"))
+                .map_err(|e| format!("{sta} couldn't make an AirDrop sender: {e}"))?;
+            let disc = sender
+                .discover(target)
+                .await
+                .map_err(|e| format!("{sta} AirDrop /Discover failed: {e}"))?;
+            let outcome = sender
+                .send(target, &Payload::Files(vec![file_path]), svc.flags, None)
+                .await
+                .map_err(|e| format!("{sta} AirDrop send failed: {e}"))?;
+            Ok((disc, outcome))
+        }
+        .await;
 
         backend.down().await.unwrap();
-        let (disc, outcome) = result.unwrap_or_else(|saw_peer| {
-            if !saw_peer {
-                panic!("{sta} heard no AWDL peer in 30 s");
-            }
-            panic!("{sta} never found mDNS AirDrop service {AIRDROP_INSTANCE} in 30 s");
-        });
+        let (disc, outcome) = sent.unwrap_or_else(|why| panic!("{why}"));
         let disc = disc.expect("AirDrop /Discover returned None");
         assert_eq!(disc.computer_name, AIRDROP_RECEIVER_NAME);
         assert_eq!(outcome, Outcome::Delivered);
