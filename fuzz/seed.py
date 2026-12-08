@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Seed each fuzz target's corpus from tests/vectors/airdrop-vectors.json,
-and the AWDL ones with frames built here.
+and the AWDL ones with frames built here and the two recorded from C-OWL.
 
 Usage: seed.py <corpus dir>
 """
@@ -74,5 +74,12 @@ data = header(0x0008, US, PHONE) + bytes([0xAA, 0xAA, 3, 0, 0x17, 0xF2, 8, 0, 3,
 frames = b"".join(struct.pack("<H", len(f)) + f for f in (mif, data))
 seed("awdl", "mif-data", b"\x01" + frames)
 seed("awdl", "mif-data-shared", b"\x00" + frames)
+# And the PSF and MIF recorded from C-OWL, in the order it sent them.
+owl = b""
+for name in ("psf_owl.bin", "mif_owl.bin"):
+    with open(os.path.join(root, "crates", "owly-awdl", "tests", "vectors", name), "rb") as f:
+        frame = f.read()
+    owl += struct.pack("<H", len(frame)) + frame
+seed("awdl", "owl-psf-mif", b"\x01" + owl)
 radiotap_header = struct.pack("<BBHI", 0, 0, 9, 1 << 2) + bytes([24])
 seed("radiotap", "mif", radiotap_header + mif)
