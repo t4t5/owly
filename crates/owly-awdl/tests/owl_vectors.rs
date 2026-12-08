@@ -1,4 +1,4 @@
-//! C-OWL frame vectors and deterministic parser regression tests.
+//! The two frames recorded from C-OWL in `vectors/`.
 
 use owly_awdl::channel::{Channel, SLOTS};
 use owly_awdl::frame::{self, Received, subtype};
@@ -165,83 +165,4 @@ fn mif_owl_accepts_short_zero_padding_and_rejects_nonzero_tail() {
             "tail {tail:02x?} should be rejected as Truncated"
         );
     }
-}
-
-// Targeted deterministic regression suite; continuous fuzzing lives in
-// fuzz/fuzz_targets/awdl.rs via `just fuzz`.
-#[test]
-fn malformed_and_mutated_frames_never_panic() {
-    let radio = RadioConstraints {
-        channel: Channel(149),
-        presence: Presence::Fixed,
-    };
-    let mut node = Node::new(
-        Config::new(MacAddr([0x02, 0x99, 0x88, 0x77, 0x66, 0x55]), "fuzz", radio),
-        Time(0),
-    );
-
-    let mut state: u64 = 0x1234_5678_9abc_def0;
-    let mut next_u64 = || -> u64 {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-
-    let mut case_idx = 0u64;
-    for len in [0usize, 1, 2, 16, 24, 36, 40, 64, 128, 256, 512] {
-        for fill in [0x00u8, 0xffu8] {
-            let buf = vec![fill; len];
-            exercise_parsers(&buf, &mut node, Time(10_000 + case_idx * 100));
-            case_idx += 1;
-        }
-    }
-
-    for _ in 0..300 {
-        let len = (next_u64() as usize) % 512;
-        let mut buf = vec![0u8; len];
-        for b in &mut buf {
-            *b = next_u64() as u8;
-        }
-        exercise_parsers(&buf, &mut node, Time(100_000 + case_idx * 100));
-        case_idx += 1;
-    }
-
-    let corpus = [PSF_OWL, MIF_OWL];
-    for i in 0..300 {
-        let base = corpus[i % corpus.len()];
-        let trunc = ((next_u64() as usize) % (base.len() + 1)).max(1);
-        let mut mutated = base[..trunc].to_vec();
-        if !mutated.is_empty() {
-            let idx = (next_u64() as usize) % mutated.len();
-            mutated[idx] ^= (next_u64() as u8) | 1;
-        }
-        exercise_parsers(&mutated, &mut node, Time(1_000_000 + case_idx * 100));
-        case_idx += 1;
-    }
-}
-
-fn exercise_parsers(bytes: &[u8], node: &mut Node, now: Time) {
-    let _ = frame::parse_header(bytes);
-    let _ = Advert::parse(bytes);
-    if let Ok(Received::Action { tlvs: inner, .. }) = frame::parse(bytes) {
-        let _ = Advert::parse(inner);
-        for t in tlvs(inner).flatten() {
-            let _ = SyncParams::parse(t.value);
-            let _ = ElectionParams::parse_v1(t.value);
-            let _ = ElectionParams::parse_v2(t.value);
-            let _ = HtCapabilities::parse(t.value);
-            let _ = DataPathState::parse(t.value);
-            let _ = parse_arpa(t.value);
-            let _ = parse_version(t.value);
-        }
-    }
-    let _ = node
-        .handle(Input::Frame {
-            rx_time: now,
-            rssi: Some(-60),
-            bytes,
-        })
-        .count();
 }
