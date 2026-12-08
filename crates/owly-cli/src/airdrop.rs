@@ -370,6 +370,22 @@ fn random_service_id() -> io::Result<String> {
     Ok(mdns::service_id(bytes))
 }
 
+/// Stable receiver service ID derived from the interface's link-local address,
+/// so restarting `owly receive` on the same link reuses the same instance
+/// instead of stacking duplicates on Apple peers (#125).
+///
+/// For a modified EUI-64 address (`fe80::XXYY:ZZff:feAA:BBCC`), this recovers
+/// the 6-byte interface MAC; otherwise it takes 6 bytes of the interface
+/// identifier.
+fn interface_service_id(addr: Ipv6Addr) -> String {
+    let o = addr.octets();
+    let mut id = [o[8], o[9], o[10], o[13], o[14], o[15]];
+    if o[11] == 0xff && o[12] == 0xfe {
+        id[0] ^= 0x02;
+    }
+    mdns::service_id(id)
+}
+
 /// BLE-5: a fresh tag per advert.
 fn random_tag() -> io::Result<[u8; 3]> {
     let mut tag = [0; 3];
@@ -663,8 +679,8 @@ async fn run_receiver(
     let (receiver, mut events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
     tokio::spawn(receiver.run());
 
-    let service_id = random_service_id()?;
-    let _registration = if no_mdns {
+    let service_id = interface_service_id(iface.addr);
+    let registration = if no_mdns {
         None
     } else {
         let service = Service {
@@ -687,13 +703,15 @@ async fn run_receiver(
     );
 
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
-            _ = tokio::signal::ctrl_c() => return Ok(ExitCode::SUCCESS),
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
         };
         let Some(event) = event else {
-            return Ok(ExitCode::SUCCESS);
+            break;
         };
         match event {
             ReceiverEvent::Discovered { peer, .. } => eprintln!("seen by {peer}"),
@@ -748,11 +766,35 @@ async fn run_receiver(
             ReceiverEvent::Failed { reason, .. } => eprintln!("transfer failed: {reason}"),
         }
     }
+    // A detached responder would be killed with the runtime before its
+    // goodbye goes out, leaving stale records on Apple peers (#125).
+    if let Some(registration) = registration {
+        match tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("mDNS withdrawal failed: {e}"),
+            Err(_) => eprintln!("mDNS withdrawal timed out"),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_service_id_comes_from_interface_address() {
+        let mac = MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        let id = interface_service_id(mac.link_local());
+        assert_eq!(id, "aabbccddee01");
+        assert_eq!(interface_service_id(mac.link_local()), id);
+
+        let other = MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02]);
+        assert_ne!(interface_service_id(other.link_local()), id);
+
+        let plain: Ipv6Addr = "fe80::1".parse().unwrap();
+        assert_eq!(interface_service_id(plain), "000000000001");
+    }
 
     #[test]
     fn straight_and_curly_apostrophes_name_the_same_receiver() {

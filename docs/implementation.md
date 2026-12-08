@@ -7,6 +7,7 @@ Requirements here have IDs with the prefix `OWLY` and follow the spec's conventi
 ## Choices
 
 - **Receiver port (MDNS-1):** Owly's receiver listens on TCP `8771`, the port omdrop's firewall rule opens on `awdl0`, and publishes it in SRV. The sender's probe under DISC-5 goes to `8770`, the port Apple devices listen on.
+- **Receiver service ID (MDNS-3):** `owly receive` derives its 12-hex-digit instance ID from `awdl0`'s link-local address (its pinned AWDL MAC) rather than picking a fresh random ID each run, so restarting after a crash or missed goodbye updates the same mDNS entry instead of stacking duplicates on Apple peers.
 - **TXT flags (MDNS-5):** `0x089`. DVZip isn't advertised, so Apple senders upload gzip.
 - **Decline (ASK-2):** a declined or timed-out `/Ask` gets `401`, then the connection is closed.
 - **AWDL values:** Owly announces AWDL version 3.4; HT capability info `0x11ce`, A-MPDU parameters `0x1b` and RX MCS mask `0xff` (one stream); and Data Path State flags `0x8f24`, with country code `X0\0`, its master channel in the social channel map, its AWDL address and 2 bytes of extended flags.

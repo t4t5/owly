@@ -4,7 +4,7 @@
 
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
@@ -22,9 +22,24 @@ pub struct Mdns {
     burst: Option<Burst>,
 }
 
-/// A registered service, withdrawn when dropped.
+/// A registered service. Dropping it asks the responder to stop; call
+/// [`Registration::withdraw`] to wait for the goodbye before exiting, so
+/// peers don't keep stale records in their caches.
 pub struct Registration {
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
+    withdrawn: oneshot::Receiver<io::Result<()>>,
+}
+
+impl Registration {
+    /// Withdraw the records and wait for the goodbye to be sent.
+    pub async fn withdraw(mut self) -> io::Result<()> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.withdrawn
+            .await
+            .map_err(|_| io::Error::other("mDNS responder stopped before withdrawal"))?
+    }
 }
 
 /// A running browse, which stops when dropped.
@@ -54,9 +69,13 @@ impl Mdns {
     pub async fn register(&self, service: Service) -> io::Result<Registration> {
         let socket = self.socket()?;
         let (stop, stopped) = oneshot::channel::<()>();
+        let (withdrawn, done) = oneshot::channel();
         let this = self.clone();
-        tokio::spawn(async move { this.respond(socket, service, stopped).await });
-        Ok(Registration { _stop: stop })
+        tokio::spawn(async move { this.respond(socket, service, stopped, withdrawn).await });
+        Ok(Registration {
+            stop: Some(stop),
+            withdrawn: done,
+        })
     }
 
     /// Browses `_airdrop._tcp` until the browse is dropped (MDNS-6).
@@ -107,6 +126,7 @@ impl Mdns {
         socket: UdpSocket,
         service: Service,
         mut stopped: oneshot::Receiver<()>,
+        withdrawn: oneshot::Sender<io::Result<()>>,
     ) {
         let group = self.group();
         let announcement = service.announcement();
@@ -134,8 +154,25 @@ impl Mdns {
                 }
             }
         }
-        // Withdraw the records (RFC 6762 §10.1).
-        let _ = socket.send_to(&service.goodbye(), group).await;
+        // Withdraw the records (RFC 6762 §10.1). When the radio asks for
+        // bursts, send one burst of goodbyes so a peer that only visits this
+        // channel in some slots still hears it (MDNS-7).
+        let goodbye = service.goodbye();
+        let (copies, interval) = match self.burst {
+            Some(burst) => (burst.count.max(1), burst.interval),
+            None => (1, Duration::ZERO),
+        };
+        let mut result = Ok(());
+        for i in 0..copies {
+            if i > 0 {
+                sleep(interval).await;
+            }
+            if let Err(e) = socket.send_to(&goodbye, group).await {
+                result = Err(e);
+                break;
+            }
+        }
+        let _ = withdrawn.send(result);
     }
 
     async fn browse_loop(
