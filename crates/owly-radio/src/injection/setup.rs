@@ -54,6 +54,9 @@ pub(crate) fn prepare(
     journal: &mut Journal,
 ) -> Result<Prepared, Error> {
     let station = probe::find_station(ops, settings).map_err(|m| Error::no_radio(m.say))?;
+    if station.blocked {
+        return Err(Error::not_now(probe::turned_off()));
+    }
     let mut s = Setup {
         ops,
         settings,
@@ -424,6 +427,7 @@ impl Setup<'_> {
             ops.sleep(Duration::from_millis(100));
         }
         self.station.wiphy = ops.wiphy(&self.station.phy);
+        self.station.regdom = ops.regdom();
         Ok(())
     }
 

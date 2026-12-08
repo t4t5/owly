@@ -57,6 +57,8 @@ struct FakeOps {
     late_supplicant: bool,
     /// UFW is on.
     ufw: bool,
+    /// rfkill blocks the card: Wi-Fi is turned off.
+    rfkill: bool,
     /// The station's gateway answers a ping, while it's associated.
     gateway: Mutex<bool>,
     /// NetworkManager reconnects by itself once it has the station back.
@@ -121,6 +123,7 @@ impl FakeOps {
             fail_monitor: false,
             late_supplicant: false,
             ufw: false,
+            rfkill: false,
             gateway: Mutex::new(true),
             autoconnect: true,
             managed: Mutex::new(BTreeMap::new()),
@@ -194,6 +197,9 @@ impl Ops for FakeOps {
     }
     fn wiphy(&self, _phy: &str) -> Option<Wiphy> {
         Some(self.wiphy.lock().unwrap().clone())
+    }
+    fn rfkill_blocked(&self, _phy: &str) -> bool {
+        self.rfkill
     }
     fn mac(&self, iface: &str) -> Option<MacAddr> {
         if iface == "awdl0" && self.awdl() {
@@ -1062,6 +1068,123 @@ async fn active_monitor_mode() {
     assert!(!awdl.accept_addba);
     assert_eq!(awdl.rate, TxRate::parse("mcs7").unwrap());
     backend.down().await.unwrap();
+}
+
+/// The world's regulatory domain, with 44 and 149 left without no-IR on
+/// the card, as cfg80211's beacon hints leave the channels it heard an AP
+/// on.
+fn world_with_beacon_hints(o: &mut FakeOps) {
+    *o.regdom.lock().unwrap() = "00".into();
+}
+
+#[test]
+fn probe_keeps_off_5ghz_under_the_worlds_domain() {
+    let fx = Fx::with(|o| {
+        mt7612u(o);
+        world_with_beacon_hints(o);
+    });
+    let caps = fx.backend().probe();
+    assert_eq!(caps.missing, [], "{caps:?}");
+    assert_eq!(caps.channel, Some(6));
+    assert!(
+        caps.issues.iter().any(|i| i.contains("set country")),
+        "{:?}",
+        caps.issues
+    );
+    // The channels agree with the one picked.
+    let why: Vec<_> = caps.card.unwrap().channels.iter().map(|c| c.why).collect();
+    assert_eq!(why, [None, Some("world"), Some("world")]);
+
+    // With a country to ask for, 149 as before, and nothing to say.
+    let mut settings = fx.settings();
+    settings.country = Some("CA".into());
+    let caps = fx.backend_with(settings).probe();
+    assert_eq!(caps.channel, Some(149));
+    assert!(
+        caps.card
+            .as_ref()
+            .unwrap()
+            .channels
+            .iter()
+            .all(|c| c.transmit)
+    );
+    assert!(
+        !caps.issues.iter().any(|i| i.contains("set country")),
+        "{:?}",
+        caps.issues
+    );
+
+    // Only 5 GHz allowed in radio.toml: no channel left, and the same
+    // advice, once.
+    let mut settings = fx.settings();
+    settings.channels = Some(vec![149, 44]);
+    let caps = fx.backend_with(settings).probe();
+    assert_eq!(caps.missing[0].id, "radio");
+    assert!(caps.missing[0].say.contains("set country"), "{caps:?}");
+    assert!(
+        !caps.issues.iter().any(|i| i.contains("set country")),
+        "{:?}",
+        caps.issues
+    );
+
+    // Concurrent mode keeps the station on its AP and isn't concerned:
+    // its channels are left alone.
+    let fx = Fx::with(|o| {
+        ax211(o);
+        o.wiphy.lock().unwrap().self_managed_reg = false;
+        world_with_beacon_hints(o);
+    });
+    let mut settings = fx.settings();
+    settings.channels = Some(vec![149, 6]);
+    let caps = fx.backend_with(settings).probe();
+    assert_eq!(caps.mode, Some(Mode::Concurrent));
+    assert_eq!(caps.channel, Some(149));
+    assert!(caps.card.unwrap().channels.iter().all(|c| c.transmit));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn active_monitor_keeps_off_5ghz_under_the_worlds_domain() {
+    let fx = Fx::with(|o| {
+        mt7612u(o);
+        world_with_beacon_hints(o);
+    });
+    let mut backend = fx.backend();
+    backend.up().await.unwrap();
+    assert_eq!(fx.awdl().radio.channel.0, 6);
+    let calls = fx.ops.calls();
+    assert!(calls.contains(&format!("freq {MONITOR} 2437")), "{calls:?}");
+    assert!(
+        !calls.contains(&format!("freq {MONITOR} 5745")),
+        "{calls:?}"
+    );
+    backend.down().await.unwrap();
+}
+
+#[test]
+fn probe_says_wifi_is_turned_off() {
+    let fx = Fx::with(|o| {
+        mt7612u(o);
+        o.rfkill = true;
+    });
+    let caps = fx.backend().probe();
+    assert!(caps.hardware);
+    assert_eq!(caps.channel, None);
+    assert_eq!(caps.missing.len(), 1);
+    assert_eq!(caps.missing[0].id, "radio");
+    assert!(caps.missing[0].say.contains("turned off"), "{caps:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turned_off_card_is_left_alone() {
+    let fx = Fx::with(|o| {
+        mt7612u(o);
+        o.rfkill = true;
+    });
+    let e = fx.backend().up().await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotNow);
+    assert!(e.message.contains("turned off"), "{e}");
+    assert_eq!(fx.ops.calls(), Vec::<String>::new(), "nothing changed");
+    assert_eq!(fx.journal(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
