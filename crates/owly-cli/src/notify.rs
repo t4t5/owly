@@ -6,9 +6,15 @@ use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
 use owly_airdrop::proto::messages::Offer;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 use zbus::zvariant::Value;
 
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// How long a call may go unanswered once nothing is gained by waiting: a
+/// daemon that hangs is given up on, and said so only in the debug log.
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[zbus::proxy(
     interface = "org.freedesktop.Notifications",
@@ -46,15 +52,9 @@ pub(crate) struct Notifier {
     body_markup: bool,
 }
 
-/// An active Accept/Decline prompt notification awaiting user interaction.
-pub(crate) struct PendingPrompt {
-    proxy: NotificationsProxy<'static>,
-    id: u32,
-    actions: ActionInvokedStream,
-    actions_done: bool,
-    closed: NotificationClosedStream,
-    closed_done: bool,
-}
+/// An Accept/Decline notification, shown and watched by a task of its own.
+/// Dropping it takes the notification down.
+pub(crate) struct Toast(oneshot::Receiver<bool>);
 
 impl Notifier {
     pub(crate) async fn connect() -> Result<Self, String> {
@@ -91,71 +91,132 @@ impl Notifier {
             .await;
     }
 
-    pub(crate) async fn prompt_request(
+    /// Asks for an Accept/Decline notification that expires at `deadline`,
+    /// without waiting for the daemon: the caller's own prompt and deadline
+    /// (ASK-2) go on whether or not it ever answers.
+    pub(crate) fn prompt(
         &self,
         sender: &str,
         model: &str,
         offer: &Offer,
-        timeout: Duration,
-    ) -> Result<PendingPrompt, String> {
-        let actions = self
-            .proxy
-            .receive_action_invoked()
-            .await
-            .map_err(|e| format!("ActionInvoked stream: {e}"))?;
-        let closed = self
-            .proxy
-            .receive_notification_closed()
-            .await
-            .map_err(|e| format!("NotificationClosed stream: {e}"))?;
+        deadline: Instant,
+    ) -> Toast {
         let summary = format_prompt_summary(sender);
         let body = format_body(
             &format_offer_summary(sender, model, offer),
             self.body_markup,
         );
-        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        let id = self
-            .proxy
-            .notify(
-                "owly",
-                0,
-                "network-wireless",
-                &summary,
-                &body,
-                &["accept", "Accept", "decline", "Decline"],
-                HashMap::new(),
-                timeout_ms,
-            )
-            .await
-            .map_err(|e| format!("Notify: {e}"))?;
-        Ok(PendingPrompt {
-            proxy: self.proxy.clone(),
-            id,
-            actions,
-            actions_done: false,
-            closed,
-            closed_done: false,
-        })
+        let (answer, toast) = oneshot::channel();
+        tokio::spawn(run_prompt(
+            self.proxy.clone(),
+            summary,
+            body,
+            deadline,
+            answer,
+        ));
+        Toast(toast)
     }
 }
 
-impl PendingPrompt {
-    pub(crate) async fn wait(&mut self) -> Option<bool> {
-        let mut actions = (&mut self.actions)
-            .map(|sig| sig.args().ok().map(|a| (a.id, a.action_key.to_string())));
-        let mut closed = (&mut self.closed).map(|sig| sig.args().ok().map(|a| a.id));
-        wait_prompt_streams(
-            self.id,
-            &mut actions,
-            &mut self.actions_done,
-            &mut closed,
-            &mut self.closed_done,
-        )
-        .await
+impl Toast {
+    /// The button pressed, or `None` once the notification can't answer
+    /// any more: it was dismissed, it expired, or the daemon failed.
+    pub(crate) async fn answer(&mut self) -> Option<bool> {
+        (&mut self.0).await.ok()
     }
 
-    pub(crate) async fn close(self) {
-        let _ = self.proxy.close_notification(self.id).await;
+    /// A toast whose daemon says nothing until the sender is used.
+    #[cfg(test)]
+    pub(crate) fn pending() -> (oneshot::Sender<bool>, Self) {
+        let (answer, toast) = oneshot::channel();
+        (answer, Self(toast))
+    }
+}
+
+/// Gives a call that's no longer worth waiting for `CALL_TIMEOUT` to finish.
+async fn bounded<T>(what: &str, call: impl Future<Output = zbus::Result<T>>) -> Option<T> {
+    match tokio::time::timeout(CALL_TIMEOUT, call).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(e)) => {
+            tracing::debug!("{what}: {e}");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("{what}: no reply in {CALL_TIMEOUT:?}");
+            None
+        }
+    }
+}
+
+/// Subscribes to the daemon's signals, then asks for the notification, so
+/// that no answer slips by between the two.
+async fn show_prompt(
+    proxy: &NotificationsProxy<'static>,
+    summary: &str,
+    body: &str,
+    deadline: Instant,
+) -> zbus::Result<(u32, ActionInvokedStream, NotificationClosedStream)> {
+    let actions = proxy.receive_action_invoked().await?;
+    let closed = proxy.receive_notification_closed().await?;
+    // What's left of the caller's deadline, and never 0, which asks for a
+    // notification that doesn't expire.
+    let left = deadline.saturating_duration_since(Instant::now());
+    let timeout_ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1);
+    let id = proxy
+        .notify(
+            "owly",
+            0,
+            "network-wireless",
+            summary,
+            body,
+            &["accept", "Accept", "decline", "Decline"],
+            HashMap::new(),
+            timeout_ms,
+        )
+        .await?;
+    Ok((id, actions, closed))
+}
+
+/// One prompt's notification, from Notify to CloseNotification. It ends when
+/// a button is pressed, when the notification closes, or when the `Toast` is
+/// dropped: the caller was answered elsewhere, or its deadline passed.
+async fn run_prompt(
+    proxy: NotificationsProxy<'static>,
+    summary: String,
+    body: String,
+    deadline: Instant,
+    mut answer: oneshot::Sender<bool>,
+) {
+    let show = show_prompt(&proxy, &summary, &body, deadline);
+    tokio::pin!(show);
+    let shown = tokio::select! {
+        shown = &mut show => shown.inspect_err(|e| tracing::debug!("notification prompt: {e}")).ok(),
+        // Notify is still out: its reply has the id that takes the
+        // notification down, should the daemon get to showing it.
+        () = answer.closed() => bounded("notification prompt", &mut show).await,
+    };
+    let Some((id, mut actions, mut closed)) = shown else {
+        return;
+    };
+    let mut pressed =
+        (&mut actions).map(|sig| sig.args().ok().map(|a| (a.id, a.action_key.to_string())));
+    let mut gone = (&mut closed).map(|sig| sig.args().ok().map(|a| a.id));
+    let (mut actions_done, mut closed_done) = (false, false);
+    let decision = tokio::select! {
+        decision = wait_prompt_streams(
+            id,
+            &mut pressed,
+            &mut actions_done,
+            &mut gone,
+            &mut closed_done,
+        ) => decision,
+        () = answer.closed() => None,
+    };
+    if let Some(yes) = decision {
+        let _ = answer.send(yes);
+    }
+    if !closed_done {
+        bounded("CloseNotification", proxy.close_notification(id)).await;
     }
 }
 
