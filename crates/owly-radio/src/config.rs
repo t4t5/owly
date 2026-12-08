@@ -7,7 +7,7 @@
 //! country = "DE"           # exclusive modes: the regulatory domain to ask for, else the AP's
 //! channels = [6]           # exclusive modes: overrides the driver's channel order
 //! aggregation = true       # overrides the driver's rx_ampdu: accept the phone's Block Ack session
-//! tx_rate = "mcs7"         # the data frame rate
+//! tx_rate = "mcs7"         # overrides the driver's tx_rate: the data frame rate
 //! hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
 //! tx_amsdu = true          # send unicast as A-MSDUs where the peer takes them
 //! ```
@@ -68,14 +68,12 @@ impl Config {
                 "{CONFIG}: country is a two-letter code in capitals, such as \"DE\", not {c:?}"
             ));
         }
-        let tx_rate = match &self.tx_rate {
-            Some(r) => Some(TxRate::parse(r).ok_or_else(|| {
-                format!(
-                    "{CONFIG}: tx_rate is a rate in Mbit/s (6, 9, 12, 18, 24, 36, 48 or 54), or mcs0 to mcs15 with an optional -sgi, not {r:?}"
-                )
-            })?),
-            None => None,
-        };
+        let tx_rate = self
+            .tx_rate
+            .as_deref()
+            .map(parse_tx_rate)
+            .transpose()
+            .map_err(|e| format!("{CONFIG}: {e}"))?;
         if let Some(c) = self
             .channels
             .iter()
@@ -100,6 +98,15 @@ impl Config {
             run_dir,
         })
     }
+}
+
+/// A `tx_rate`, as radio.toml and drivers.toml give it.
+pub(crate) fn parse_tx_rate(r: &str) -> Result<TxRate, String> {
+    TxRate::parse(r).ok_or_else(|| {
+        format!(
+            "tx_rate is a rate in Mbit/s (6, 9, 12, 18, 24, 36, 48 or 54), or mcs0 to mcs15 with an optional -sgi, not {r:?}"
+        )
+    })
 }
 
 #[cfg(test)]

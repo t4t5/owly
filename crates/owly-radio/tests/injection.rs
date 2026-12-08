@@ -1025,6 +1025,8 @@ async fn active_monitor_mode() {
     assert_eq!(awdl.radio.channel.0, 149);
     assert_eq!(awdl.radio.presence, Presence::Fixed);
     assert!(awdl.accept_addba && awdl.no_ack);
+    // The driver's rate, where radio.toml gives none.
+    assert_eq!(awdl.rate, TxRate::parse("mcs4").unwrap());
     let calls = fx.ops.calls();
     assert_eq!(
         calls[..9],
