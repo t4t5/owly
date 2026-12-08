@@ -54,8 +54,9 @@ pub struct On {
 
 #[derive(clap::Args)]
 pub struct ReceiveArgs {
-    /// Emit JSON Lines events; read {"id":N,"accept":true/false} from stdin.
-    #[arg(long, conflicts_with = "accept")]
+    /// Emit JSON Lines events; read {"id":N,"accept":true/false} from stdin,
+    /// or with --accept, accept each request and leave stdin alone.
+    #[arg(long)]
     json: bool,
     #[command(flatten)]
     on: On,
@@ -704,7 +705,7 @@ async fn run_receiver(
     if args.json {
         let input = tokio::io::BufReader::new(tokio::io::stdin());
         tokio::select! {
-            result = json::receive(events, input, io::stdout()) => result?,
+            result = json::receive(events, accept, input, io::stdout()) => result?,
             _ = tokio::signal::ctrl_c() => {},
         }
         return Ok(ExitCode::SUCCESS);

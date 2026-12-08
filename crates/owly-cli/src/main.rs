@@ -118,7 +118,7 @@ mod cli_tests {
     use super::*;
 
     #[test]
-    fn json_is_opt_in_and_conflicts_with_automatic_acceptance() {
+    fn json_is_opt_in_and_works_with_automatic_acceptance() {
         for command in [
             vec!["owly", "browse"],
             vec!["owly", "receive"],
@@ -129,7 +129,7 @@ mod cli_tests {
             json.push("--json");
             assert!(Cli::try_parse_from(json).is_ok());
         }
-        assert!(Cli::try_parse_from(["owly", "receive", "--json", "--accept"]).is_err());
+        assert!(Cli::try_parse_from(["owly", "receive", "--json", "--accept"]).is_ok());
         assert!(Cli::try_parse_from(["owly", "receive", "--accept"]).is_ok());
     }
 }

@@ -63,8 +63,11 @@ struct Decision {
 
 /// Diagnostics stay on stderr. Returning drops unanswered requests (a decline).
 /// Keeping input/output injectable lets tests exercise the actual pipe loop.
+/// With `accept`, each request is accepted once it's reported, and the input
+/// isn't read, so a caller that closes it doesn't stop the receiver.
 pub async fn receive(
     mut events: mpsc::Receiver<ReceiverEvent>,
+    accept: bool,
     input: impl AsyncBufRead + Unpin,
     mut output: impl Write,
 ) -> io::Result<()> {
@@ -73,7 +76,7 @@ pub async fn receive(
     write_event(&mut output, &Event::Ready)?;
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = lines.next_line(), if !accept => {
                 let Some(line) = line? else { return Ok(()) };
                 match serde_json::from_str::<Decision>(&line) {
                     Ok(answer) => {
@@ -120,6 +123,11 @@ pub async fn receive(
                     }
                 };
                 write_event(&mut output, &event)?;
+                if accept {
+                    for (_, request) in pending.drain() {
+                        request.accept();
+                    }
+                }
             }
         }
     }
@@ -245,7 +253,7 @@ mod tests {
         drop(tx);
         let (_keep_input_open, input) = tokio::io::duplex(256);
         let mut bytes = Vec::new();
-        receive(rx, BufReader::new(input), &mut bytes)
+        receive(rx, false, BufReader::new(input), &mut bytes)
             .await
             .unwrap();
         let values: Vec<serde_json::Value> = String::from_utf8(bytes)
@@ -269,10 +277,13 @@ mod tests {
     async fn closing_stdin_stops_an_otherwise_live_receiver() {
         let (_tx, rx) = mpsc::channel(1);
         let mut output = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), receive(rx, &b""[..], &mut output))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            receive(rx, false, &b""[..], &mut output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(output, b"{\"event\":\"ready\"}\n");
     }
 
@@ -328,6 +339,7 @@ mod tests {
         let (lines, mut output) = mpsc::unbounded_channel();
         let frontend = tokio::spawn(receive(
             rx,
+            action == "auto",
             BufReader::new(reader),
             Lines(lines, Vec::new()),
         ));
@@ -380,7 +392,9 @@ mod tests {
                     json!({"event":"withdrawn","id":id})
                 );
             }
-            "eof" => {
+            // EOF declines unanswered requests, unless --accept answered
+            // them already.
+            "eof" | "auto" => {
                 drop(input);
             }
             _ => unreachable!(),
@@ -388,7 +402,7 @@ mod tests {
         let outcome = sender_task.await.unwrap();
         assert_eq!(
             outcome,
-            if action == "accept" {
+            if action == "accept" || action == "auto" {
                 Outcome::Delivered
             } else {
                 Outcome::Declined
@@ -400,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn decisions_answer_only_pending_requests_and_eof_declines() {
-        for action in ["accept", "decline", "withdraw", "timeout", "eof"] {
+        for action in ["accept", "decline", "withdraw", "timeout", "eof", "auto"] {
             tokio::time::timeout(Duration::from_secs(5), exercise_request(action))
                 .await
                 .unwrap();
