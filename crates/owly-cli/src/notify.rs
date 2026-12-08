@@ -16,6 +16,10 @@ const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 /// daemon that hangs is given up on, and said so only in the debug log.
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long the daemon gets to say what it can do when `owly receive` starts,
+/// which may have D-Bus start it first.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How many result notifications may wait for the daemon. With that many
 /// waiting it has stopped answering, and further ones are dropped.
 const INFO_QUEUE: usize = 16;
@@ -70,17 +74,30 @@ pub(crate) struct Toast(oneshot::Receiver<bool>);
 
 impl Notifier {
     pub(crate) async fn connect() -> Result<Self, String> {
-        let conn = zbus::Connection::session()
+        Self::connect_on(zbus::Connection::session()).await
+    }
+
+    /// On the bus that `bus` connects to, within `CONNECT_TIMEOUT` in all.
+    async fn connect_on(
+        bus: impl Future<Output = zbus::Result<zbus::Connection>>,
+    ) -> Result<Self, String> {
+        let daemon = "org.freedesktop.Notifications";
+        let connect = async {
+            let conn = bus.await.map_err(|e| format!("session D-Bus: {e}"))?;
+            let proxy = NotificationsProxy::new(&conn)
+                .await
+                .map_err(|e| format!("{daemon}: {e}"))?;
+            // SEC-4: a daemon that doesn't say whether it reads bodies as
+            // markup isn't sent the sender's text, escaped or not.
+            let capabilities = proxy
+                .get_capabilities()
+                .await
+                .map_err(|e| format!("{daemon}: {e}"))?;
+            Ok((proxy, capabilities.iter().any(|c| c == "body-markup")))
+        };
+        let (proxy, body_markup) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
-            .map_err(|e| format!("session D-Bus: {e}"))?;
-        let proxy = NotificationsProxy::new(&conn)
-            .await
-            .map_err(|e| format!("org.freedesktop.Notifications: {e}"))?;
-        let body_markup = proxy
-            .get_capabilities()
-            .await
-            .map(|caps| caps.iter().any(|c| c == "body-markup"))
-            .unwrap_or(false);
+            .unwrap_or_else(|_| Err(format!("{daemon}: no reply in {CONNECT_TIMEOUT:?}")))?;
         let (infos, queue) = mpsc::channel(INFO_QUEUE);
         let sender = proxy.clone();
         tokio::spawn(send_infos(queue, move |info: Info| {
@@ -551,6 +568,18 @@ mod tests {
             format_body(text, true),
             "Alice&apos;s &amp; Bob&apos;s &lt;a href=&quot;https://evil.example&quot;&gt;link&lt;/a&gt;"
         );
+    }
+
+    /// A bus or a daemon that never answers costs `owly receive` its
+    /// notifications, and `CONNECT_TIMEOUT` of its start.
+    #[tokio::test(start_paused = true)]
+    async fn connecting_gives_up_on_a_bus_that_never_answers() {
+        let start = Instant::now();
+        let Err(e) = Notifier::connect_on(std::future::pending()).await else {
+            panic!("connected to nothing");
+        };
+        assert_eq!(e, "org.freedesktop.Notifications: no reply in 5s");
+        assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
     }
 
     fn info(summary: &str) -> Info {
