@@ -1,7 +1,8 @@
 //! Safe-Rust (`#![forbid(unsafe_code)]`) USB Wi-Fi dongle wire framing and `nusb` transport.
 //!
-//! Provides clean-room USB bulk/control framing codecs for the two chipsets
-//! validated for active-monitor AWDL (`owly-radio`):
+//! Provides clean-room USB bulk/control framing codecs for two USB chipsets.
+//! `owly-radio` runs the MT7612U in active-monitor mode through the kernel's
+//! `mt76x2u`; it has no active-monitor record for the AR9271:
 //! - [`Mt7612uCodec`]: MediaTek MT7612U (`mt76x2u`, dual-band 5 GHz channels 44/149)
 //! - [`Ar9271Codec`]: Qualcomm Atheros AR9271 (`ath9k_htc`, 2.4 GHz channel 6)
 
