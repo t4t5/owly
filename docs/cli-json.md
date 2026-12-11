@@ -2,7 +2,7 @@
 
 These opt-in options allow desktop frontends and scripts to use Owly without parsing terminal formatting or answering its interactive prompt. They do not change the AirDrop protocol, radio mode or privilege model.
 
-Without `--json`, the existing human-readable output and interactive receiver prompt remain the default. `--json` is supported by `browse`, `receive` and `radio up`; this change does not add JSON output to `send`.
+Without `--json`, the existing human-readable output and interactive receiver prompt remain the default. `--json` is supported by `browse`, `receive`, `radio up` and `send`.
 
 ## Transport
 
@@ -74,6 +74,24 @@ Use `false` to decline. `id` must be a non-negative integer and `accept` must be
 Multiple requests can be pending; associate each prompt with its own `id`. Handle `withdrawn` to close expired prompts. `timeout` is the configured approval window rather than a fresh deadline starting when a frontend renders its UI. Discovery-only observations are not emitted in JSON mode.
 
 Without `--accept`, keep stdin open while waiting for transfers. EOF stops the receiver and drops unanswered requests, which declines them. Ctrl-C also stops the receiver. After an answer, the underlying driver owns transfer completion and cleanup. Output write failures and input read errors also stop the JSON loop. Do not reuse IDs between receiver processes; IDs are local to one process.
+
+## Sending
+
+```sh
+owly send --json --to ID -- FILES...
+```
+
+Each event is one line on stdout, and the progress line of the human output is not printed:
+
+| Event | Fields | Meaning |
+| --- | --- | --- |
+| `accepted` | none | The receiver accepted the request; the upload follows. |
+| `progress` | `sent`, `total` | Bytes of the upload so far, out of the total. |
+| `delivered` | none | The receiver stored the files. |
+| `declined` | none | The receiver declined. Exit status 1. |
+| `failed` | `reason` | The transfer failed. Exit status 2. |
+
+The last event is always `delivered`, `declined` or `failed`, and the exit status matches it. Diagnostics such as `looking for ...` stay on stderr. Without `--json`, `send` keeps its human output.
 
 ## Frontend lifecycle
 

@@ -123,6 +123,7 @@ mod cli_tests {
             vec!["owly", "browse"],
             vec!["owly", "receive"],
             vec!["owly", "radio", "up"],
+            vec!["owly", "send", "photo.jpg"],
         ] {
             assert!(Cli::try_parse_from(&command).is_ok());
             let mut json = command;
@@ -131,5 +132,6 @@ mod cli_tests {
         }
         assert!(Cli::try_parse_from(["owly", "receive", "--json", "--accept"]).is_ok());
         assert!(Cli::try_parse_from(["owly", "receive", "--accept"]).is_ok());
+        assert!(Cli::try_parse_from(["owly", "send", "--json", "--to", "Hera", "a.jpg"]).is_ok());
     }
 }
