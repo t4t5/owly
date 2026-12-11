@@ -98,6 +98,12 @@ impl Setup<'_> {
             .ok_or_else(|| Error::no_radio(format!("{} has no MAC address.", self.station.name)))
     }
 
+    fn perm_station_mac(&self) -> Result<MacAddr, Error> {
+        self.ops
+            .perm_mac(&self.station.name)
+            .ok_or_else(|| Error::no_radio(format!("{} has no MAC address.", self.station.name)))
+    }
+
     /// Shared mode: AWDL on the AP's channel, with the station left
     /// associated. A monitor interface carries the station's MAC, and the
     /// station ACKs the phone's unicast.
@@ -227,7 +233,6 @@ impl Setup<'_> {
         let ops = self.ops;
         let name = self.station.name.clone();
         let mode = self.station.quirk.mode;
-        let sta_mac = self.station_mac()?;
         // Without a regulatory domain to ask for, the channels the card may
         // use are known now: don't take Wi-Fi down for none.
         if self.settings.country.is_none() && self.station.tx_channels(self.settings).is_empty() {
@@ -244,14 +249,21 @@ impl Setup<'_> {
         // What to reconnect to afterwards; it has to be read while
         // connected. NetworkManager has to let go of the station, or it
         // brings it straight back.
-        let connection = ops.nm_connection(&name);
+        let was_managed = ops.nm_managed(&name);
+        let connection = was_managed.then(|| ops.nm_connection(&name)).flatten();
         self.record(Step::Station {
             station: name.clone(),
             connection,
+            was_managed,
         })?;
-        ops.set_managed(&name, false);
+        if was_managed {
+            ops.set_managed(&name, false);
+        }
         ops.set_up(&name, false)
             .map_err(|e| Error::no_radio(format!("Couldn't take {name} down: {e}")))?;
+        // Read the permanent hardware MAC after NetworkManager lets go, so a
+        // random MAC from NM's background scanning doesn't become awdl0's.
+        let sta_mac = self.perm_station_mac()?;
         // Before the interfaces, so teardown gives power management back
         // once they're gone.
         self.mt76()?;
@@ -472,6 +484,9 @@ impl Setup<'_> {
                 ops.set_kind(&name, Kind::Adhoc).map_err(|e| {
                     Error::no_radio(format!("Couldn't make {name} an ad-hoc cell: {e}"))
                 })?;
+                if ops.mac(&name) != Some(mac) {
+                    cell_mac(ops, &name, mac);
+                }
                 name.clone()
             }
         };

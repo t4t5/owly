@@ -43,6 +43,11 @@ pub trait Ops: Send + Sync {
         false
     }
     fn mac(&self, iface: &str) -> Option<MacAddr>;
+    /// The radio's permanent hardware MAC, falling back to the interface's
+    /// current address when unavailable.
+    fn perm_mac(&self, iface: &str) -> Option<MacAddr> {
+        self.mac(iface)
+    }
     fn index(&self, iface: &str) -> Option<u32>;
     fn exists(&self, iface: &str) -> bool;
     /// The frequency in MHz the interface is on: a station's AP, a joined
@@ -75,6 +80,10 @@ pub trait Ops: Send + Sync {
     fn read(&self, path: &Path) -> Option<String>;
     fn write(&self, path: &Path, value: &str) -> io::Result<()>;
 
+    /// Whether NetworkManager currently manages the interface.
+    fn nm_managed(&self, _iface: &str) -> bool {
+        true
+    }
     /// Tells NetworkManager to manage the interface, or leave it alone.
     fn set_managed(&self, iface: &str, managed: bool);
     /// The UUID of the connection NetworkManager has up on a station.
@@ -216,6 +225,17 @@ impl Ops for System {
             .ok()
     }
 
+    fn perm_mac(&self, iface: &str) -> Option<MacAddr> {
+        if let Some(phy) = self.phy(iface)
+            && let Some(mac) = fs::read_to_string(Path::new(IEEE80211).join(phy).join("macaddress"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+        {
+            return Some(mac);
+        }
+        self.mac(iface)
+    }
+
     fn index(&self, iface: &str) -> Option<u32> {
         fs::read_to_string(Path::new(NET).join(iface).join("ifindex"))
             .ok()?
@@ -314,6 +334,15 @@ impl Ops for System {
 
     fn write(&self, path: &Path, value: &str) -> io::Result<()> {
         fs::write(path, value)
+    }
+
+    fn nm_managed(&self, iface: &str) -> bool {
+        let Some(out) = self.output("nmcli", &["-g", "GENERAL.STATE", "device", "show", iface])
+        else {
+            return true;
+        };
+        // NM_DEVICE_STATE_UNMANAGED = 10; numeric prefix is locale-independent.
+        out.trim().split_whitespace().next() != Some("10")
     }
 
     fn set_managed(&self, iface: &str, managed: bool) {

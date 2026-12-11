@@ -42,6 +42,8 @@ pub enum Step {
     Station {
         station: String,
         connection: Option<String>,
+        #[serde(default = "default_true")]
+        was_managed: bool,
     },
     /// The station made into the cell or a monitor: make it a station.
     StationType { station: String },
@@ -229,10 +231,13 @@ fn undo(ops: &dyn Ops, step: &Step, state: &mut Undo) -> Result<(), String> {
         Step::Station {
             station,
             connection,
+            was_managed,
         } => {
             let _ = ops.set_up(station, true);
-            ops.set_managed(station, true);
-            give_back(ops, station, connection.as_deref(), state.converted);
+            if *was_managed {
+                ops.set_managed(station, true);
+                give_back(ops, station, connection.as_deref(), state.converted);
+            }
         }
     }
     Ok(())
@@ -267,6 +272,10 @@ fn give_back(ops: &dyn Ops, station: &str, connection: Option<&str>, converted: 
         ops.sleep(Duration::from_secs(1));
     }
     tracing::warn!("{station} is a station again, but didn't reconnect to {uuid}");
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -305,13 +314,18 @@ mod tests {
         let step = Step::Station {
             station: "wlan0".into(),
             connection: Some("8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10".into()),
+            was_managed: true,
         };
         let json = serde_json::to_string(&step).unwrap();
         assert_eq!(
             json,
-            r#"{"step":"station","station":"wlan0","connection":"8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10"}"#
+            r#"{"step":"station","station":"wlan0","connection":"8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10","was_managed":true}"#
         );
         assert_eq!(serde_json::from_str::<Step>(&json).unwrap(), step);
+        // Legacy journal entries without `was_managed` default to true.
+        let legacy =
+            r#"{"step":"station","station":"wlan0","connection":"8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10"}"#;
+        assert_eq!(serde_json::from_str::<Step>(legacy).unwrap(), step);
         assert!(is_uuid("8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10"));
         assert!(!is_uuid("--"));
     }
