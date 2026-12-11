@@ -70,6 +70,7 @@ const LIMIT_TYPES: u16 = 2;
 const MNTR_FLAG_OTHER_BSS: u16 = 4;
 const MNTR_FLAG_ACTIVE: u16 = 6;
 const CHAN_HT20: u32 = 1;
+const CHAN_HT40PLUS: u32 = 3;
 const CHAN_WIDTH_20: u32 = 1;
 const AUTHTYPE_OPEN_SYSTEM: u32 = 0;
 const HIDDEN_SSID_NOT_IN_USE: u32 = 0;
@@ -442,12 +443,14 @@ impl Nl80211 {
         self.genl.request(CMD_SET_INTERFACE, 0, &a).map(drop)
     }
 
-    /// Tunes a monitor interface, 20 MHz wide (HT20).
-    pub fn set_freq(&mut self, ifindex: u32, freq: u32) -> io::Result<()> {
+    /// Tunes a monitor interface, 20 MHz wide (HT20), or with `ht40` 40 MHz
+    /// with its second channel above (HT40+).
+    pub fn set_freq(&mut self, ifindex: u32, freq: u32, ht40: bool) -> io::Result<()> {
         let mut a = Attrs::new();
-        a.u32(ATTR_IFINDEX, ifindex)
-            .u32(ATTR_WIPHY_FREQ, freq)
-            .u32(ATTR_WIPHY_CHANNEL_TYPE, CHAN_HT20);
+        a.u32(ATTR_IFINDEX, ifindex).u32(ATTR_WIPHY_FREQ, freq).u32(
+            ATTR_WIPHY_CHANNEL_TYPE,
+            if ht40 { CHAN_HT40PLUS } else { CHAN_HT20 },
+        );
         self.genl.request(CMD_SET_WIPHY, 0, &a).map(drop)
     }
 

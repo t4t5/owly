@@ -30,6 +30,10 @@
 #                try, in order, of those the card may transmit on (default
 #                [44, 149, 6]: an iPhone gives channel 6 a slot or two in
 #                sixteen, and 44 or 149 several). Shared mode uses the AP's
+#   monitor_ht40 active-monitor mode: the monitor 40 MHz wide on 5 GHz, HT20
+#                where that fails. Owly's HT capabilities invite 40 MHz
+#                frames, and an iPhone sends them: a 20 MHz monitor hears
+#                only its retries, at its lowest rates (default false)
 #   rx_ampdu     accept the phone's Block Ack session (AWDL-15), where the
 #                hardware answers its A-MPDUs itself (default false)
 #   tx_noack     send unicast once, without waiting for the hardware's ACK
@@ -82,10 +86,11 @@ notes = "MediaTek MT7921 (14c3:7961, kernel 7.2.9) and MT7922 (14c3:0616, kernel
 status = "tested"
 mode = "active-monitor"
 channels = [149, 44, 6]
+monitor_ht40 = true
 rx_ampdu = true
 supports_tx_ldpc = true
 tx_rate = "mcs4"
-notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs. Sending to an iPhone 12 (iOS 26.1) on 149 at MCS 4 rather than 12 Mbit/s: a 4.5 MB photo in 4.7 s instead of 8.7 s, a 38 MB video in 37 s instead of 112 s; MCS 7 was no faster. Behind a wall, at the edge of range, MCS 4 reached the phone as often as 12 Mbit/s (one photo in two), while at MCS 7 the phone never saw the computer."
+notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs. Sending to an iPhone 12 (iOS 26.1) on 149 at MCS 4 rather than 12 Mbit/s: a 4.5 MB photo in 4.7 s instead of 8.7 s, a 38 MB video in 37 s instead of 112 s; MCS 7 was no faster. Behind a wall, at the edge of range, MCS 4 reached the phone as often as 12 Mbit/s (one photo in two), while at MCS 7 the phone never saw the computer. On 149 with a 20 MHz monitor, an iPhone 12 (iOS 26.1) sent at MCS 0 and 1 only, and 1 frame in 6 came only as a retry: a 38.5 MB video took 81 s (0.47 MB/s). With the monitor 40 MHz wide it sent at 40 MHz, mostly MCS 7, and the same video took 17 s (2.3 MB/s); sending to the phone was unchanged (34 s). On 6 the monitor stays 20 MHz: a 4.5 MB photo in 4.4 s."
 
 [drivers.iwlwifi]
 status = "tested"
