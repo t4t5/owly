@@ -244,12 +244,16 @@ impl Setup<'_> {
         // What to reconnect to afterwards; it has to be read while
         // connected. NetworkManager has to let go of the station, or it
         // brings it straight back.
-        let connection = ops.nm_connection(&name);
+        let was_managed = ops.nm_managed(&name);
+        let connection = was_managed.then(|| ops.nm_connection(&name)).flatten();
         self.record(Step::Station {
             station: name.clone(),
             connection,
+            was_managed,
         })?;
-        ops.set_managed(&name, false);
+        if was_managed {
+            ops.set_managed(&name, false);
+        }
         ops.set_up(&name, false)
             .map_err(|e| Error::no_radio(format!("Couldn't take {name} down: {e}")))?;
         // Before the interfaces, so teardown gives power management back
