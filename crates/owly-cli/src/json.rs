@@ -42,8 +42,26 @@ pub enum Event {
     },
 }
 
+/// What `owly send --json` reports. Its own enum, because a send has no
+/// receiver transfer `id`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SendEvent {
+    /// The receiver accepted the request; the upload follows.
+    Accepted,
+    Progress {
+        sent: u64,
+        total: u64,
+    },
+    Delivered,
+    Declined,
+    Failed {
+        reason: String,
+    },
+}
+
 /// Complete and flush each line so a pipe reader can respond immediately.
-pub fn write_event(output: &mut impl Write, event: &Event) -> io::Result<()> {
+pub fn write_event<E: Serialize>(output: &mut impl Write, event: &E) -> io::Result<()> {
     serde_json::to_writer(&mut *output, event).map_err(|error| {
         io::Error::new(
             error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
@@ -192,6 +210,37 @@ mod tests {
         assert_eq!(
             value,
             json!({"event":"receiver","id":"abc","name":name,"address":"[fe80::1%4]:8770"})
+        );
+    }
+
+    #[test]
+    fn send_events_have_their_own_shapes() {
+        let mut bytes = Vec::new();
+        for event in [
+            SendEvent::Accepted,
+            SendEvent::Progress { sent: 1, total: 4 },
+            SendEvent::Delivered,
+            SendEvent::Declined,
+            SendEvent::Failed {
+                reason: "no \"space\"".into(),
+            },
+        ] {
+            write_event(&mut bytes, &event).unwrap();
+        }
+        let values: Vec<serde_json::Value> = String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                json!({"event":"accepted"}),
+                json!({"event":"progress","sent":1,"total":4}),
+                json!({"event":"delivered"}),
+                json!({"event":"declined"}),
+                json!({"event":"failed","reason":"no \"space\""}),
+            ]
         );
     }
 

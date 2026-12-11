@@ -115,6 +115,10 @@ pub struct SendArgs {
     /// Don't send the BLE advert that wakes Apple receivers (BLE-1).
     #[arg(long)]
     no_ble: bool,
+    /// Emit JSON Lines events (accepted, progress, delivered, declined,
+    /// failed) on stdout instead of the progress line on stderr.
+    #[arg(long)]
+    json: bool,
     files: Vec<PathBuf>,
 }
 
@@ -214,6 +218,7 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
         url,
         seconds,
         no_ble,
+        json,
         files,
     } = args;
     let (iface, name) = on.resolve()?;
@@ -267,31 +272,56 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
     let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let printer = tokio::spawn(async move {
         while let Some(event) = updates.recv().await {
+            if json {
+                let event = match event {
+                    Event::Accepted => json::SendEvent::Accepted,
+                    Event::Progress(p) => json::SendEvent::Progress {
+                        sent: p.sent,
+                        total: p.total,
+                    },
+                };
+                // A closed pipe shows up as the transfer's own result below.
+                let _ = json::write_event(&mut std::io::stdout(), &event);
+                continue;
+            }
             match event {
                 Event::Accepted => eprintln!("accepted"),
                 Event::Progress(p) => eprint!("\r{} / {} bytes", p.sent, p.total),
             }
         }
-        eprintln!();
+        if !json {
+            eprintln!();
+        }
     });
     let outcome = sender
         .send(target.addr, &payload, target.flags, Some(events))
         .await?;
     let _ = printer.await;
-    Ok(match outcome {
-        Outcome::Delivered => {
-            println!("delivered");
-            ExitCode::SUCCESS
-        }
-        Outcome::Declined => {
-            println!("declined");
-            ExitCode::from(1)
-        }
-        Outcome::Failed(reason) => {
-            println!("failed: {reason}");
-            ExitCode::from(2)
-        }
-    })
+    let (code, event, text) = match outcome {
+        Outcome::Delivered => (
+            ExitCode::SUCCESS,
+            json::SendEvent::Delivered,
+            "delivered".to_string(),
+        ),
+        Outcome::Declined => (
+            ExitCode::from(1),
+            json::SendEvent::Declined,
+            "declined".to_string(),
+        ),
+        Outcome::Failed(reason) => (
+            ExitCode::from(2),
+            json::SendEvent::Failed {
+                reason: reason.clone(),
+            },
+            format!("failed: {reason}"),
+        ),
+    };
+    if json {
+        json::write_event(&mut std::io::stdout(), &event)?;
+    } else {
+        println!("{text}");
+    }
+    Ok(code)
 }
 
 struct Interface {
