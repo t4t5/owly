@@ -1585,14 +1585,42 @@ async fn exclusive_mode_preserves_unmanaged_station() {
     );
     let calls_up = fx.ops.calls();
     assert!(
-        !calls_up.iter().any(|c| c.starts_with(&format!("managed {STATION}"))),
+        !calls_up
+            .iter()
+            .any(|c| c.starts_with(&format!("managed {STATION}"))),
         "unexpected NM call on unmanaged station: {calls_up:?}"
     );
     backend.down().await.unwrap();
     let calls_down = fx.since(calls_up.len());
     assert!(
-        !calls_down.iter().any(|c| c.starts_with(&format!("managed {STATION}"))),
+        !calls_down
+            .iter()
+            .any(|c| c.starts_with(&format!("managed {STATION}"))),
         "unmanaged station must not be handed back to NM: {calls_down:?}"
     );
     assert_eq!(fx.ops.managed.lock().unwrap().get(STATION), Some(&false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exclusive_mode_ibss_fallback_resets_random_scan_mac() {
+    let perm: MacAddr = STATION_MAC.parse().unwrap();
+    let random_scan: MacAddr = "02:aa:bb:cc:dd:ee".parse().unwrap();
+    let fx = Fx::with(|o| {
+        intel(o);
+        o.ibss_refused = true;
+        o.autoconnect = false;
+        o.perm_mac = Some(perm);
+        o.ifaces.lock().unwrap().get_mut(STATION).unwrap().mac = random_scan;
+    });
+    let mut backend = fx.backend();
+    let link = backend.up().await.unwrap();
+    assert_eq!(link.mac, perm);
+    assert_eq!(fx.awdl().addr, perm);
+    assert_eq!(fx.ops.mac(STATION), Some(perm));
+    assert!(
+        fx.ops.calls().contains(&format!("mac {STATION} {perm}")),
+        "station fallback should reset random MAC to permanent MAC: {:?}",
+        fx.ops.calls()
+    );
+    backend.down().await.unwrap();
 }

@@ -323,8 +323,7 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Step>(&json).unwrap(), step);
         // Legacy journal entries without `was_managed` default to true.
-        let legacy =
-            r#"{"step":"station","station":"wlan0","connection":"8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10"}"#;
+        let legacy = r#"{"step":"station","station":"wlan0","connection":"8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10"}"#;
         assert_eq!(serde_json::from_str::<Step>(legacy).unwrap(), step);
         assert!(is_uuid("8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10"));
         assert!(!is_uuid("--"));

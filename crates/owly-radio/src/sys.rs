@@ -229,7 +229,7 @@ impl Ops for System {
         if let Some(phy) = self.phy(iface)
             && let Some(mac) = fs::read_to_string(Path::new(IEEE80211).join(phy).join("macaddress"))
                 .ok()
-                .and_then(|s| s.trim().parse().ok())
+                .and_then(|s| parse_perm_mac(&s))
         {
             return Some(mac);
         }
@@ -427,6 +427,11 @@ pub fn parse_if_inet6(text: &str, iface: &str) -> Option<(Ipv6Addr, bool)> {
     })
 }
 
+fn parse_perm_mac(text: &str) -> Option<MacAddr> {
+    let mac: MacAddr = text.trim().parse().ok()?;
+    (mac.0 != [0; 6] && !mac.is_multicast()).then_some(mac)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +454,16 @@ fe80000000000000840804fffe8a2bf5 06 40 20 80     mon0
         assert!(!tentative);
         assert_eq!(parse_if_inet6(text, "lo"), None, "not link scope");
         assert_eq!(parse_if_inet6(text, "wlan0"), None);
+    }
+
+    #[test]
+    fn perm_mac_filters_zero_and_multicast() {
+        assert_eq!(parse_perm_mac("00:00:00:00:00:00\n"), None);
+        assert_eq!(parse_perm_mac("01:00:5e:00:00:01\n"), None);
+        assert_eq!(parse_perm_mac("ff:ff:ff:ff:ff:ff\n"), None);
+        assert_eq!(
+            parse_perm_mac("a8:29:dc:07:9a:54\n"),
+            Some("a8:29:dc:07:9a:54".parse().unwrap())
+        );
     }
 }
