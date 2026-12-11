@@ -132,7 +132,16 @@ impl Slots {
     /// taken, or `None` if there's no room.
     fn admit(&mut self, peer: Ipv6Addr, max: usize) -> Option<u64> {
         if self.held.values().filter(|s| s.peer == peer).count() >= MAX_PER_PEER {
-            return None;
+            let (&key, _) = self
+                .held
+                .iter()
+                .filter(|(_, s)| s.peer == peer && !s.busy)
+                .min_by_key(|(_, s)| s.progress)?;
+            let slot = self.held.remove(&key).unwrap();
+            tracing::debug!(peer = %slot.peer, "closing a quiet connection from the same peer to make room");
+            if let Some(abort) = slot.abort {
+                abort.abort();
+            }
         }
         if self.held.len() >= max {
             let (&key, _) = self
@@ -541,9 +550,30 @@ mod tests {
     fn one_address_gets_a_few_connections() {
         let mut slots = Slots::default();
         for _ in 0..MAX_PER_PEER {
-            assert!(slots.admit(addr(1), 16).is_some());
+            let key = slots.admit(addr(1), 16).unwrap();
+            slots.held.get_mut(&key).unwrap().busy = true;
         }
         assert_eq!(slots.admit(addr(1), 16), None);
         assert!(slots.admit(addr(2), 16).is_some());
+    }
+
+    // spec: SEC-10
+    #[test]
+    fn one_address_evicts_its_quietest_idle_connection() {
+        let mut slots = Slots::default();
+        let keys: Vec<u64> = (0..MAX_PER_PEER)
+            .map(|_| slots.admit(addr(1), 16).unwrap())
+            .collect();
+        let other = slots.admit(addr(2), 16).unwrap();
+        // Make keys[0] busy so keys[1] is the oldest idle connection for addr(1),
+        // while keys[2] and keys[3] have newer progress.
+        slots.held.get_mut(&keys[0]).unwrap().busy = true;
+        slots.held.get_mut(&keys[2]).unwrap().progress += Duration::from_secs(5);
+        slots.held.get_mut(&keys[3]).unwrap().progress += Duration::from_secs(10);
+
+        let new = slots.admit(addr(1), 16).unwrap();
+        let mut left: Vec<u64> = slots.held.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, [keys[0], keys[2], keys[3], other, new]);
     }
 }
