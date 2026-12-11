@@ -61,8 +61,9 @@ pub trait Ops: Send + Sync {
     fn set_kind(&self, iface: &str, kind: Kind) -> io::Result<()>;
     fn set_mac(&self, iface: &str, mac: MacAddr) -> io::Result<()>;
     fn set_up(&self, iface: &str, up: bool) -> io::Result<()>;
-    /// Tunes a monitor interface (HT20).
-    fn set_freq(&self, iface: &str, freq: u32) -> io::Result<()>;
+    /// Tunes a monitor interface: HT20, or with `ht40` HT40 with its second
+    /// channel above.
+    fn set_freq(&self, iface: &str, freq: u32, ht40: bool) -> io::Result<()>;
     /// Joins AWDL's BSSID as an HT20 ad-hoc cell on a fixed channel.
     fn join_ibss(&self, iface: &str, freq: u32) -> io::Result<()>;
     fn leave_ibss(&self, iface: &str) -> io::Result<()>;
@@ -272,8 +273,8 @@ impl Ops for System {
         Rtnl::open()?.set_up(self.ifindex(iface)?, up)
     }
 
-    fn set_freq(&self, iface: &str, freq: u32) -> io::Result<()> {
-        Nl80211::open()?.set_freq(self.ifindex(iface)?, freq)
+    fn set_freq(&self, iface: &str, freq: u32, ht40: bool) -> io::Result<()> {
+        Nl80211::open()?.set_freq(self.ifindex(iface)?, freq, ht40)
     }
 
     fn join_ibss(&self, iface: &str, freq: u32) -> io::Result<()> {

@@ -55,6 +55,8 @@ struct FakeOps {
     /// wpa_supplicant lets go late: the station is a station again once
     /// the monitor is added.
     late_supplicant: bool,
+    /// No monitor tunes 40 MHz wide.
+    monitor_no_ht40: bool,
     /// UFW is on.
     ufw: bool,
     /// rfkill blocks the card: Wi-Fi is turned off.
@@ -122,6 +124,7 @@ impl FakeOps {
             ibss_refused: false,
             fail_monitor: false,
             late_supplicant: false,
+            monitor_no_ht40: false,
             ufw: false,
             rfkill: false,
             gateway: Mutex::new(true),
@@ -295,8 +298,12 @@ impl Ops for FakeOps {
         }
         Ok(())
     }
-    fn set_freq(&self, iface: &str, freq: u32) -> io::Result<()> {
-        self.call(format!("freq {iface} {freq}"));
+    fn set_freq(&self, iface: &str, freq: u32, ht40: bool) -> io::Result<()> {
+        let wide = if ht40 { " ht40" } else { "" };
+        self.call(format!("freq {iface} {freq}{wide}"));
+        if ht40 && self.monitor_no_ht40 {
+            return Err(io::Error::from_raw_os_error(22)); // EINVAL
+        }
         let mut ifaces = self.ifaces.lock().unwrap();
         // cfg80211 tunes a monitor only while every running interface is one.
         if iface == MONITOR && ifaces.values().any(|i| !i.kind.contains("monitor")) {
@@ -1044,8 +1051,8 @@ async fn active_monitor_mode() {
             format!("add phy0 {MONITOR} active-monitor"),
             format!("mac {MONITOR} {STATION_MAC}"),
             format!("up {MONITOR}"),
-            format!("freq {STATION} 5745"),
-            format!("freq {MONITOR} 5745"),
+            format!("freq {STATION} 5745 ht40"),
+            format!("freq {MONITOR} 5745 ht40"),
         ]
     );
     backend.down().await.unwrap();
@@ -1154,7 +1161,9 @@ async fn active_monitor_keeps_off_5ghz_under_the_worlds_domain() {
     let calls = fx.ops.calls();
     assert!(calls.contains(&format!("freq {MONITOR} 2437")), "{calls:?}");
     assert!(
-        !calls.contains(&format!("freq {MONITOR} 5745")),
+        !calls
+            .iter()
+            .any(|c| c.starts_with(&format!("freq {MONITOR} 5745"))),
         "{calls:?}"
     );
     backend.down().await.unwrap();
@@ -1209,8 +1218,49 @@ async fn an_active_monitor_outlasts_a_late_supplicant() {
             format!("down {STATION}"),
             format!("type {STATION} monitor"),
             format!("up {STATION}"),
+            format!("freq {STATION} 5745 ht40"),
+            format!("freq {MONITOR} 5745 ht40"),
+        ]
+    );
+    backend.down().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_active_monitor_is_40_mhz_wide_where_it_can_be() {
+    let tunes = |fx: &Fx| -> Vec<String> {
+        let calls = fx.ops.calls().into_iter();
+        calls.filter(|c| c.starts_with("freq")).collect()
+    };
+    // Where no monitor tunes 40 MHz wide, 20 MHz on the same channel.
+    let fx = Fx::with(|o| {
+        mt7612u(o);
+        o.monitor_no_ht40 = true;
+    });
+    let mut backend = fx.backend();
+    backend.up().await.unwrap();
+    assert_eq!(fx.awdl().radio.channel.0, 149);
+    assert_eq!(
+        tunes(&fx),
+        [
+            format!("freq {STATION} 5745 ht40"),
+            format!("freq {MONITOR} 5745 ht40"),
             format!("freq {STATION} 5745"),
             format!("freq {MONITOR} 5745"),
+        ]
+    );
+    backend.down().await.unwrap();
+
+    // Always 20 MHz on 2.4 GHz.
+    let fx = Fx::with(mt7612u);
+    let mut settings = fx.settings();
+    settings.channels = Some(vec![6]);
+    let mut backend = fx.backend_with(settings);
+    backend.up().await.unwrap();
+    assert_eq!(
+        tunes(&fx),
+        [
+            format!("freq {STATION} 2437"),
+            format!("freq {MONITOR} 2437"),
         ]
     );
     backend.down().await.unwrap();

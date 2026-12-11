@@ -32,6 +32,10 @@ pub struct Quirk {
     /// AP's.
     #[serde(default = "default_channels")]
     pub channels: Vec<u8>,
+    /// Active-monitor mode's monitor 40 MHz wide on 5 GHz, so the radio
+    /// hears the 40 MHz frames its HT capabilities invite.
+    #[serde(default)]
+    pub monitor_ht40: bool,
     /// Accept the phone's Block Ack session (AWDL-15). Needs
     /// the hardware to answer A-MPDUs with a Block Ack itself.
     #[serde(default)]
@@ -227,6 +231,7 @@ mod tests {
             (Mode::ActiveMonitor, vec![149, 44, 6])
         );
         assert!(usb.rx_ampdu, "legacy turned -A on there");
+        assert!(usb.monitor_ht40);
         assert_eq!(usb.tx_rate.as_deref(), Some("mcs4"));
         let (mt7921, _) = quirks.get("mt7921e", None);
         assert_eq!(mt7921.mode, Mode::ActiveMonitor);

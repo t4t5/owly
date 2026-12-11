@@ -568,6 +568,8 @@ impl Setup<'_> {
             .map_err(|e| Error::no_radio(format!("Couldn't make {name} a monitor: {e}")))?;
         self.monitor(Kind::Monitor { active: true }, mac)?;
         for &f in freqs {
+            // 2.4 GHz has no room for the second channel.
+            let mut ht40 = self.station.quirk.monitor_ht40 && f > 5000;
             // wpa_supplicant lets go of the station a moment after
             // NetworkManager does, and makes it a station again as it goes.
             // If that happens after the station became a monitor, cfg80211
@@ -583,12 +585,26 @@ impl Setup<'_> {
                     let _ = ops.set_kind(&name, Kind::Monitor { active: false });
                     let _ = ops.set_up(&name, true);
                 }
-                let _ = ops.set_freq(&name, f);
-                tuned = ops.set_freq(MONITOR, f);
+                loop {
+                    let _ = ops.set_freq(&name, f, ht40);
+                    tuned = ops.set_freq(MONITOR, f, ht40);
+                    match &tuned {
+                        Err(e) if ht40 && e.kind() != io::ErrorKind::ResourceBusy => {
+                            tracing::info!(
+                                "the active monitor can't be 40 MHz wide on {f} MHz: {e}"
+                            );
+                            ht40 = false;
+                        }
+                        _ => break,
+                    }
+                }
                 !matches!(&tuned, Err(e) if e.kind() == io::ErrorKind::ResourceBusy)
             });
             match tuned {
                 Ok(()) => {
+                    if ht40 {
+                        tracing::info!("the active monitor is 40 MHz wide on {f} MHz");
+                    }
                     if tries > 1 {
                         tracing::info!("the active monitor tuned to {f} MHz after {tries} tries");
                     }
