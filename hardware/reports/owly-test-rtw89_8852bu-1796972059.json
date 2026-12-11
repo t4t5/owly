@@ -1,0 +1,62 @@
+{
+  "owly": "0.5.0",
+  "time": 1796972059,
+  "kernel": "7.3.7-arch1-1",
+  "os": "Arch Linux",
+  "machine": "Panasonic Corporation CFSV8-2",
+  "driver": "rtw89_8852bu",
+  "device": "35bc:0108",
+  "status": "untested",
+  "mode": "exclusive",
+  "channel": 44,
+  "transfers": "owly",
+  "steps": [
+    {
+      "step": "probe",
+      "result": "pass",
+      "detail": "ready"
+    },
+    {
+      "step": "NetworkManager",
+      "result": "pass",
+      "detail": "leaves Owly's interfaces alone"
+    },
+    {
+      "step": "baseline",
+      "result": "skipped",
+      "detail": "Wi-Fi has no default route"
+    },
+    {
+      "step": "start",
+      "result": "pass",
+      "ms": 3809
+    },
+    {
+      "step": "phone heard",
+      "result": "pass"
+    },
+    {
+      "step": "shown on the phone",
+      "result": "pass"
+    },
+    {
+      "step": "phone -> computer",
+      "result": "pass"
+    },
+    {
+      "step": "computer -> phone",
+      "result": "pass",
+      "ms": 9134
+    },
+    {
+      "step": "stop",
+      "result": "pass",
+      "ms": 2495
+    }
+  ],
+  "wifi": {
+    "baseline": null,
+    "window": null,
+    "after": null
+  }
+}
