@@ -63,8 +63,6 @@ struct FakeOps {
     gateway: Mutex<bool>,
     /// NetworkManager reconnects by itself once it has the station back.
     autoconnect: bool,
-    /// Permanent hardware MAC for the phy, when it differs from the station's current MAC.
-    perm_mac: Option<MacAddr>,
     managed: Mutex<BTreeMap<String, bool>>,
     ifaces: Mutex<BTreeMap<String, Iface>>,
     calls: Mutex<Vec<String>>,
@@ -128,7 +126,6 @@ impl FakeOps {
             rfkill: false,
             gateway: Mutex::new(true),
             autoconnect: true,
-            perm_mac: None,
             managed: Mutex::new(BTreeMap::new()),
             ifaces: Mutex::new(ifaces),
             calls: Mutex::new(Vec::new()),
@@ -210,9 +207,6 @@ impl Ops for FakeOps {
             return self.mac(MONITOR);
         }
         self.ifaces.lock().unwrap().get(iface).map(|i| i.mac)
-    }
-    fn perm_mac(&self, iface: &str) -> Option<MacAddr> {
-        self.perm_mac.or_else(|| self.mac(iface))
     }
     fn index(&self, iface: &str) -> Option<u32> {
         self.exists(iface).then_some(7)
@@ -1548,25 +1542,6 @@ fn a_dead_holders_process_is_stopped_by_its_step() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exclusive_mode_uses_permanent_mac_over_random_scan_mac() {
-    let perm: MacAddr = STATION_MAC.parse().unwrap();
-    let random_scan: MacAddr = "02:aa:bb:cc:dd:ee".parse().unwrap();
-    let fx = Fx::with(|o| {
-        o.driver = "iwlwifi".into();
-        o.device = Some("8086:51f1".into());
-        o.perm_mac = Some(perm);
-        o.ifaces.lock().unwrap().get_mut(STATION).unwrap().mac = random_scan;
-    });
-    let mut backend = fx.backend();
-    let link = backend.up().await.unwrap();
-    assert_eq!(link.mac, perm);
-    assert_eq!(fx.awdl().addr, perm);
-    assert_eq!(fx.ops.mac(IBSS), Some(perm));
-    assert_eq!(fx.ops.mac(MONITOR), Some(perm));
-    backend.down().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn exclusive_mode_preserves_unmanaged_station() {
     let fx = Fx::with(|o| {
         o.driver = "iwlwifi".into();
@@ -1599,28 +1574,4 @@ async fn exclusive_mode_preserves_unmanaged_station() {
         "unmanaged station must not be handed back to NM: {calls_down:?}"
     );
     assert_eq!(fx.ops.managed.lock().unwrap().get(STATION), Some(&false));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn exclusive_mode_ibss_fallback_resets_random_scan_mac() {
-    let perm: MacAddr = STATION_MAC.parse().unwrap();
-    let random_scan: MacAddr = "02:aa:bb:cc:dd:ee".parse().unwrap();
-    let fx = Fx::with(|o| {
-        intel(o);
-        o.ibss_refused = true;
-        o.autoconnect = false;
-        o.perm_mac = Some(perm);
-        o.ifaces.lock().unwrap().get_mut(STATION).unwrap().mac = random_scan;
-    });
-    let mut backend = fx.backend();
-    let link = backend.up().await.unwrap();
-    assert_eq!(link.mac, perm);
-    assert_eq!(fx.awdl().addr, perm);
-    assert_eq!(fx.ops.mac(STATION), Some(perm));
-    assert!(
-        fx.ops.calls().contains(&format!("mac {STATION} {perm}")),
-        "station fallback should reset random MAC to permanent MAC: {:?}",
-        fx.ops.calls()
-    );
-    backend.down().await.unwrap();
 }
