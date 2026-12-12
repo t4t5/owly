@@ -77,6 +77,8 @@ sudo packaging/install.sh owly
 sudo systemctl daemon-reload && sudo nmcli general reload conf
 ```
 
+With SELinux on, as on Fedora, install with `sudo LIBEXECDIR=/usr/libexec packaging/install.sh owly` instead. From `/usr/lib`, systemd starts owlyd in the `init_t` domain, which can't open the netlink socket nl80211 needs, so `owly doctor` reports no usable Wi-Fi and the audit log shows a `netlink_generic_socket` denial. If you already installed it there, remove `/usr/lib/owly`, reinstall with `LIBEXECDIR`, and run `sudo systemctl daemon-reload && sudo systemctl restart owlyd`.
+
 </details>
 
 ## Usage
