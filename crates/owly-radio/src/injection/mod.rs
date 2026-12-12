@@ -80,7 +80,12 @@ pub fn hostapd() -> PathBuf {
 /// How the backend is set up on this machine (`/etc/owly/radio.toml`).
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// The Wi-Fi interface to use; else the first station.
+    /// The Wi-Fi interface to use. Unset, Owly prefers a card that can run as
+    /// things are, then a tested one, then one that isn't disruptive, then
+    /// one that would run on 5 GHz (channel 44 or 149), and of equals takes
+    /// the first interface by name. A card is disruptive when running on it
+    /// would take down a Wi-Fi connection: it's connected, and its mode is
+    /// exclusive or active monitor, which have Wi-Fi down for the session.
     pub station: Option<String>,
     /// Run on a card the quirks table doesn't mark tested.
     pub allow_untested: bool,

@@ -105,27 +105,68 @@ impl Station {
     }
 }
 
-/// The station: the one `/etc/owly/radio.toml` names, else the first
-/// managed Wi-Fi interface. Refuses a card the quirks table doesn't mark
-/// tested unless allowed.
+/// The station: the one `/etc/owly/radio.toml` names. With none named, it
+/// prefers a card that can run as things are, then a tested one, then one
+/// that isn't disruptive, then one that would run on 5 GHz (channel 44 or
+/// 149), and of equals takes the first managed interface by name. A card is
+/// disruptive when running on it would take down a Wi-Fi connection: it's
+/// connected, and its mode is exclusive or active monitor, which have Wi-Fi
+/// down for the session.
+///
+/// Refuses a card the quirks table doesn't mark tested unless allowed.
 pub fn find_station(ops: &dyn Ops, settings: &Settings) -> Result<Station, Missing> {
+    choose_station(ops, settings).0
+}
+
+/// [`find_station`] and, where it had several interfaces to choose from,
+/// which it took and why: for the log.
+pub(crate) fn choose_station(
+    ops: &dyn Ops,
+    settings: &Settings,
+) -> (Result<Station, Missing>, Option<String>) {
     let ours = [AWDL_IFACE, MONITOR, IBSS, AP, GO];
-    let name = match &settings.station {
-        Some(s) if ops.exists(s) => Some(s.clone()),
-        Some(_) => None,
-        None => ops.wifi_interfaces().into_iter().find(|i| {
-            !ours.contains(&i.as_str()) && ops.iface_type(i).as_deref() == Some("managed")
-        }),
+    let names: Vec<String> = match &settings.station {
+        Some(s) if ops.exists(s) => return (station(ops, settings, s), None),
+        Some(s) => {
+            let gone = format!("The Wi-Fi interface Owly is set to use, {s}, doesn't exist.");
+            return (Err(missing("hardware", gone)), None);
+        }
+        None => ops
+            .wifi_interfaces()
+            .into_iter()
+            .filter(|i| {
+                !ours.contains(&i.as_str()) && ops.iface_type(i).as_deref() == Some("managed")
+            })
+            .collect(),
     };
-    let Some(name) = name else {
-        return Err(missing(
-            "hardware",
-            match &settings.station {
-                Some(s) => format!("The Wi-Fi interface Owly is set to use, {s}, doesn't exist."),
-                None => "This computer has no Wi-Fi interface that Owly can use.".into(),
-            },
-        ));
+    let mut ranked: Vec<_> = names
+        .iter()
+        .map(|i| {
+            let found = station(ops, settings, i);
+            (rank(ops, settings, i, &found), found)
+        })
+        .collect();
+    // The first of the lowest.
+    let Some(at) = (0..ranked.len()).min_by_key(|&i| ranked[i].0) else {
+        let none = "This computer has no Wi-Fi interface that Owly can use.";
+        return (Err(missing("hardware", none)), None);
     };
+    let (best, found) = ranked.swap_remove(at);
+    let why = ranked.iter().map(|(rank, _)| *rank).min().map(|next| {
+        format!(
+            "no station is set: using {} (of {}), since {}",
+            names[at],
+            names.join(", "),
+            best.over(next)
+        )
+    });
+    (found, why)
+}
+
+/// The station on an interface and the card behind it, unless the quirks
+/// table and the settings refuse the card.
+fn station(ops: &dyn Ops, settings: &Settings, name: &str) -> Result<Station, Missing> {
+    let name = name.to_string();
     let driver = ops.driver(&name).unwrap_or_default();
     let device = ops.device_id(&name);
     let (quirk, source) = settings.quirks.get(&driver, device.as_deref());
@@ -199,6 +240,63 @@ pub fn find_station(ops: &dyn Ops, settings: &Settings) -> Result<Station, Missi
         regdom: ops.regdom(),
         blocked,
     })
+}
+
+/// How a station compares with the others when `/etc/owly/radio.toml` names
+/// none: the lowest is used. What decides comes first, so a card that can't
+/// run as things are never comes before one that can, whatever else is true
+/// of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    /// The report has something missing for it: it can't run as things are.
+    cant_run: bool,
+    /// Tested, then untested, then broken.
+    status: u8,
+    /// Its Wi-Fi is connected and its mode takes that down for the session.
+    disrupts: bool,
+    /// It wouldn't run on 44 or 149, where an iPhone gives AWDL more slots
+    /// than on 6.
+    off_5ghz: bool,
+}
+
+impl Rank {
+    /// What puts this rank before one that's no lower.
+    fn over(self, other: Rank) -> &'static str {
+        if self.cant_run != other.cant_run {
+            "it's the only one that can run as things are"
+        } else if self.status != other.status {
+            "it's better tested"
+        } else if self.disrupts != other.disrupts {
+            "it takes no Wi-Fi connection down"
+        } else if self.off_5ghz != other.off_5ghz {
+            "it would run on 5 GHz"
+        } else {
+            "it's the first of equals"
+        }
+    }
+}
+
+fn rank(ops: &dyn Ops, settings: &Settings, name: &str, found: &Result<Station, Missing>) -> Rank {
+    let mut caps = Capabilities::none();
+    if let Ok(station) = found {
+        describe(ops, settings, station, &mut caps);
+    }
+    // A refused card has a status too.
+    let driver = ops.driver(name).unwrap_or_default();
+    let (quirk, _) = settings.quirks.get(&driver, ops.device_id(name).as_deref());
+    Rank {
+        cant_run: found.is_err() || !caps.missing.is_empty(),
+        status: match quirk.status {
+            Status::Tested => 0,
+            Status::Untested => 1,
+            Status::Broken => 2,
+        },
+        // Shared and concurrent modes leave Wi-Fi connected, and a
+        // concurrent card that isn't connected has nothing to take down.
+        disrupts: matches!(quirk.mode, Mode::Exclusive | Mode::ActiveMonitor)
+            && ops.link_freq(name).is_some(),
+        off_5ghz: !matches!(caps.channel, Some(44 | 149)),
+    }
 }
 
 /// A card's abilities, from nl80211.
@@ -299,20 +397,23 @@ pub fn from_config(run: RunDir) -> Capabilities {
 pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
     let mut caps = Capabilities::none();
     caps.issues.extend(firewall(ops));
-    let station = match find_station(ops, settings) {
-        Ok(s) => s,
-        Err(m) => {
-            caps.missing.push(m);
-            return caps;
-        }
-    };
+    match find_station(ops, settings) {
+        Ok(station) => describe(ops, settings, &station, &mut caps),
+        Err(m) => caps.missing.push(m),
+    }
+    caps
+}
+
+/// The report on a station: its card, the mode and channel it would run on,
+/// and what stands in the way.
+fn describe(ops: &dyn Ops, settings: &Settings, station: &Station, caps: &mut Capabilities) {
     caps.hardware = true;
     caps.station = Some(station.name.clone());
     caps.driver = Some(station.driver.clone());
     caps.device = station.device.clone();
     caps.status = Some(station.quirk.status);
     caps.mode = Some(station.quirk.mode);
-    let mut card = card(ops, &station);
+    let mut card = card(ops, station);
     // As tx_channels() sees them, so the channels agree with the one picked.
     if let Some(c) = &mut card
         && station.world_only(settings)
@@ -334,15 +435,15 @@ pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
             "backend",
             format!("Owly can't read what {} can do from nl80211.", station.name),
         ));
-        return caps;
+        return;
     };
-    if let Some(m) = mode_problem(&station, settings, card) {
+    if let Some(m) = mode_problem(station, settings, card) {
         caps.missing.push(m);
-        return caps;
+        return;
     }
     if station.blocked {
         caps.missing.push(missing("radio", turned_off()));
-        return caps;
+        return;
     }
     match station.quirk.mode {
         Mode::Shared => match ops.link_freq(&station.name) {
@@ -387,7 +488,6 @@ pub fn capabilities(ops: &dyn Ops, settings: &Settings) -> Capabilities {
     if caps.channel.is_some() && station.kept_off_5ghz(settings) {
         caps.issues.push(world_5ghz().into());
     }
-    caps
 }
 
 /// What the card lacks for the mode its quirks ask for.
@@ -484,5 +584,26 @@ mod tests {
         }
         assert_eq!(social_freq(149), Some(5745));
         assert_eq!(social_freq(36), None);
+    }
+
+    #[test]
+    fn a_choice_of_card_comes_with_its_reason() {
+        let rank = |cant_run, status, disrupts, off_5ghz| Rank {
+            cant_run,
+            status,
+            disrupts,
+            off_5ghz,
+        };
+        let best = rank(false, 0, false, false);
+        // What decides is what's said, whatever else differs.
+        for (other, why) in [
+            (rank(true, 1, true, true), "only one that can run"),
+            (rank(false, 1, true, true), "better tested"),
+            (rank(false, 0, true, true), "no Wi-Fi connection down"),
+            (rank(false, 0, false, true), "5 GHz"),
+            (best, "first of equals"),
+        ] {
+            assert!(best.over(other).contains(why), "{other:?}");
+        }
     }
 }

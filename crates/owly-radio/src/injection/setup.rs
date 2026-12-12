@@ -53,7 +53,11 @@ pub(crate) fn prepare(
     settings: &Settings,
     journal: &mut Journal,
 ) -> Result<Prepared, Error> {
-    let station = probe::find_station(ops, settings).map_err(|m| Error::no_radio(m.say))?;
+    let (station, chosen) = probe::choose_station(ops, settings);
+    if let Some(chosen) = chosen {
+        tracing::info!("{chosen}");
+    }
+    let station = station.map_err(|m| Error::no_radio(m.say))?;
     if station.blocked {
         return Err(Error::not_now(probe::turned_off()));
     }

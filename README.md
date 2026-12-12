@@ -190,7 +190,7 @@ A USB adapter can run exclusive mode as a second card while the built-in one sta
 `/etc/owly/radio.toml`, all optional:
 
 ```toml
-station = "wlan0"        # the Wi-Fi interface to use; else the first station
+station = "wlan0"        # the Wi-Fi interface to use; else Owly chooses one (see below)
 allow_untested = false   # run on a card the quirks table doesn't mark tested
 reconnect_after = true   # overrides the driver's reconnect_after_monitor
 country = "DE"           # exclusive modes: the regulatory domain to ask for, else the AP's; with neither, no 5 GHz
@@ -200,6 +200,8 @@ tx_rate = "mcs7"         # overrides the driver's tx_rate: the data frame rate
 hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
 tx_amsdu = true          # send unicast as A-MSDUs where the peer takes them
 ```
+
+With `station` unset, Owly prefers a card that can run as things are, then a tested one, then one that isn't disruptive, then one that would run on 5 GHz (channel 44 or 149), and of equals takes the first interface by name. A card is disruptive when running on it would take down a Wi-Fi connection: it's connected, and its mode is exclusive or active monitor, which have Wi-Fi down for the session.
 
 What Owly does on each Wi-Fi driver comes from [`crates/owly-radio/drivers.toml`](crates/owly-radio/drivers.toml). `/etc/owly/drivers.toml`, in the same format, is read over it, so you can try settings for a new card without rebuilding.
 
