@@ -1,7 +1,7 @@
 //! `/etc/owly/radio.toml`: how the radio is set up on this machine.
 //!
 //! ```toml
-//! station = "wlan0"        # the Wi-Fi interface to use; else the first station
+//! station = "wlan0"        # the Wi-Fi interface to use; else Owly chooses one (see below)
 //! allow_untested = false   # run on a card the quirks table doesn't mark tested
 //! reconnect_after = true   # overrides the driver's reconnect_after_monitor
 //! country = "DE"           # exclusive modes: the regulatory domain to ask for, else the AP's
@@ -11,6 +11,13 @@
 //! hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
 //! tx_amsdu = true          # send unicast as A-MSDUs where the peer takes them
 //! ```
+//!
+//! With `station` unset, Owly prefers a card that can run as things are, then
+//! a tested one, then one that isn't disruptive, then one that would run on
+//! 5 GHz (channel 44 or 149), and of equals takes the first interface by
+//! name. A card is disruptive when running on it would take down a Wi-Fi
+//! connection: it's connected, and its mode is exclusive or active monitor,
+//! which have Wi-Fi down for the session.
 //!
 //! `country` matters where the kernel's regulatory domain is the world's
 //! (`00`), which allows no transmitting on 5 GHz: exclusive mode asks for it

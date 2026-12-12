@@ -15,8 +15,9 @@ use owly_awdl::{Presence, TxRate};
 use owly_radio::injection::{AP, Awdl, GO, IBSS, Injection, MONITOR, Settings, StartAwdl};
 use owly_radio::journal::Step;
 use owly_radio::nl80211::{Channel, Combination, IfType, Kind, Wiphy};
+use owly_radio::probe;
 use owly_radio::quirks::{Mode, Quirks, Status};
-use owly_radio::radio::{Announce, Backend, ErrorKind, LinkState, MacAddr, PeerInfo};
+use owly_radio::radio::{Announce, Backend, Capabilities, ErrorKind, LinkState, MacAddr, PeerInfo};
 use owly_radio::rundir::{Process, RunDir};
 use owly_radio::sys::Ops;
 use tokio::sync::watch;
@@ -32,6 +33,13 @@ struct Iface {
     freq: Option<u32>,
 }
 
+/// A card of a station's own, on a phy named after the station.
+struct Card {
+    driver: String,
+    /// None when nl80211 can't be read.
+    wiphy: Option<Wiphy>,
+}
+
 /// A Wi-Fi card with a station on `wlan0`, connected through
 /// NetworkManager. `awdl0` exists once the stand-in AWDL has touched
 /// `<dir>/awdl0`; the hidden AP is on the channel the fake hostapd writes
@@ -41,6 +49,8 @@ struct FakeOps {
     driver: String,
     device: Option<String>,
     wiphy: Mutex<Wiphy>,
+    /// The stations on cards of their own, for choosing among several.
+    cards: BTreeMap<String, Card>,
     /// What the AP the station is associated with is on.
     freq: Option<u32>,
     regdom: Mutex<String>,
@@ -59,6 +69,9 @@ struct FakeOps {
     ufw: bool,
     /// rfkill blocks the card: Wi-Fi is turned off.
     rfkill: bool,
+    /// rfkill blocks these cards of their own, as a laptop's switch does
+    /// its own card and not a USB adapter.
+    rfkill_cards: Vec<String>,
     /// The station's gateway answers a ping, while it's associated.
     gateway: Mutex<bool>,
     /// NetworkManager reconnects by itself once it has the station back.
@@ -115,6 +128,7 @@ impl FakeOps {
             driver: "mt7925e".into(),
             device: Some("14c3:0717".into()),
             wiphy: Mutex::new(wiphy()),
+            cards: BTreeMap::new(),
             freq: Some(5220),
             regdom: Mutex::new("DE".into()),
             regdom_from_ap: false,
@@ -124,12 +138,25 @@ impl FakeOps {
             late_supplicant: false,
             ufw: false,
             rfkill: false,
+            rfkill_cards: Vec::new(),
             gateway: Mutex::new(true),
             autoconnect: true,
             managed: Mutex::new(BTreeMap::new()),
             ifaces: Mutex::new(ifaces),
             calls: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Puts a station on a card of its own, with Wi-Fi connected on `freq`.
+    fn card(&mut self, station: &str, driver: &str, freq: Option<u32>, wiphy: Option<Wiphy>) {
+        let iface = Iface {
+            kind: "managed".into(),
+            mac: STATION_MAC.parse().unwrap(),
+            freq,
+        };
+        self.ifaces.lock().unwrap().insert(station.into(), iface);
+        let driver = driver.into();
+        self.cards.insert(station.into(), Card { driver, wiphy });
     }
 
     fn apply_regdom(&self, alpha2: &str) {
@@ -186,20 +213,27 @@ impl Ops for FakeOps {
             }
         })
     }
-    fn driver(&self, _iface: &str) -> Option<String> {
-        Some(self.driver.clone())
+    fn driver(&self, iface: &str) -> Option<String> {
+        let card = self.cards.get(iface);
+        Some(card.map_or(&self.driver, |c| &c.driver).clone())
     }
-    fn device_id(&self, _iface: &str) -> Option<String> {
-        self.device.clone()
+    fn device_id(&self, iface: &str) -> Option<String> {
+        self.device
+            .clone()
+            .filter(|_| !self.cards.contains_key(iface))
     }
-    fn phy(&self, _iface: &str) -> Option<String> {
-        Some("phy0".into())
+    fn phy(&self, iface: &str) -> Option<String> {
+        let own = self.cards.contains_key(iface);
+        Some(if own { iface } else { "phy0" }.into())
     }
-    fn wiphy(&self, _phy: &str) -> Option<Wiphy> {
-        Some(self.wiphy.lock().unwrap().clone())
+    fn wiphy(&self, phy: &str) -> Option<Wiphy> {
+        match self.cards.get(phy) {
+            Some(card) => card.wiphy.clone(),
+            None => Some(self.wiphy.lock().unwrap().clone()),
+        }
     }
-    fn rfkill_blocked(&self, _phy: &str) -> bool {
-        self.rfkill
+    fn rfkill_blocked(&self, phy: &str) -> bool {
+        self.rfkill || self.rfkill_cards.iter().any(|c| c == phy)
     }
     fn mac(&self, iface: &str) -> Option<MacAddr> {
         if iface == "awdl0" && self.awdl() {
@@ -717,6 +751,214 @@ fn probe_warns_of_ufw() {
         "{:?}",
         caps.issues
     );
+}
+
+/// A station on a card of its own, one with what every mode needs: its
+/// driver, the frequency its Wi-Fi is connected on, and the channels its
+/// card may transmit on, or none where nl80211 can't be read.
+type Candidate<'a> = (&'a str, Option<u32>, Option<&'a [u32]>);
+
+const SOCIAL: [u32; 3] = [2437, 5220, 5745];
+
+/// What the probe says with these cards as `wlan0`, `wlan1` and so on.
+fn probe_of(cards: &[Candidate], settings: &Settings) -> Capabilities {
+    probe_of_with(cards, settings, |_| {})
+}
+
+fn probe_of_with(
+    cards: &[Candidate],
+    settings: &Settings,
+    tweak: impl FnOnce(&mut FakeOps),
+) -> Capabilities {
+    let mut ops = FakeOps::new(Path::new("/nonexistent"));
+    for (i, &(driver, freq, freqs)) in cards.iter().enumerate() {
+        let wiphy = freqs.map(|freqs| {
+            let mut w = wiphy();
+            w.iftypes.push(IfType::P2pGo);
+            w.combinations.push(Combination {
+                limits: vec![(1, vec![IfType::Station]), (1, vec![IfType::P2pGo])],
+                max: 2,
+                channels: 2,
+            });
+            w.channels = freqs.iter().map(|f| channel(*f)).collect();
+            w
+        });
+        ops.card(&format!("wlan{i}"), driver, freq, wiphy);
+    }
+    tweak(&mut ops);
+    probe::capabilities(&ops, settings)
+}
+
+/// A driver for each status and mode, named after both.
+const DRIVERS: [&str; 12] = [
+    "tested-shared",
+    "tested-exclusive",
+    "tested-active-monitor",
+    "tested-concurrent",
+    "untested-shared",
+    "untested-exclusive",
+    "untested-active-monitor",
+    "untested-concurrent",
+    "broken-shared",
+    "broken-exclusive",
+    "broken-active-monitor",
+    "broken-concurrent",
+];
+
+fn every_driver(fx: &Fx, allow_untested: bool) -> Settings {
+    let mut table = "[drivers.\"*\"]\nstatus = \"untested\"\nmode = \"shared\"\n".to_string();
+    for driver in DRIVERS {
+        let (status, mode) = driver.split_once('-').unwrap();
+        table.push_str(&format!(
+            "[drivers.{driver}]\nstatus = \"{status}\"\nmode = \"{mode}\"\n"
+        ));
+    }
+    let mut settings = fx.settings();
+    settings.quirks = Quirks::parse(&table).unwrap();
+    settings.allow_untested = allow_untested;
+    settings
+}
+
+#[test]
+fn an_idle_usb_adapter_is_chosen_over_the_connected_onboard_card() {
+    let fx = Fx::new();
+    let mut settings = fx.settings();
+    // Intel, exclusive on channel 6, connected.
+    let onboard: Candidate = ("iwlwifi", Some(5220), Some(&SOCIAL));
+    // An MT7612U, an active monitor on 149, with no Wi-Fi to lose.
+    let adapter: Candidate = ("mt76x2u", None, Some(&SOCIAL));
+    let caps = probe_of(&[onboard, adapter], &settings);
+    assert_eq!(caps.station.as_deref(), Some("wlan1"), "{caps:?}");
+    assert_eq!(caps.mode, Some(Mode::ActiveMonitor));
+    assert_eq!(caps.channel, Some(149));
+    assert_eq!(caps.missing, [], "{caps:?}");
+    // Alone, the onboard card is the one to use.
+    let caps = probe_of(&[onboard], &settings);
+    assert_eq!(caps.station.as_deref(), Some("wlan0"), "{caps:?}");
+    assert_eq!(caps.missing, [], "{caps:?}");
+
+    // A station radio.toml names is used whatever the others are.
+    settings.station = Some("wlan0".into());
+    let caps = probe_of(&[onboard, adapter], &settings);
+    assert_eq!(caps.station.as_deref(), Some("wlan0"), "{caps:?}");
+    assert_eq!(caps.mode, Some(Mode::Exclusive));
+}
+
+#[test]
+fn a_card_with_wi_fi_turned_off_loses_to_one_that_can_run() {
+    let settings = Fx::new().settings();
+    let adapter: Candidate = ("mt76x2u", None, Some(&SOCIAL));
+    let caps = probe_of_with(&[adapter, adapter], &settings, |o| {
+        o.rfkill_cards.push("wlan0".into());
+    });
+    assert_eq!(caps.station.as_deref(), Some("wlan1"), "{caps:?}");
+    assert_eq!(caps.missing, [], "{caps:?}");
+    // With every card turned off, the first is chosen and says so.
+    let caps = probe_of_with(&[adapter, adapter], &settings, |o| o.rfkill = true);
+    assert_eq!(caps.station.as_deref(), Some("wlan0"), "{caps:?}");
+    assert_eq!(caps.missing.len(), 1, "{caps:?}");
+    assert_eq!(caps.missing[0].id, "radio");
+}
+
+#[test]
+fn a_shared_card_without_wi_fi_loses_to_an_exclusive_card_that_can_run() {
+    // Shared mode has no channel without Wi-Fi's, whatever the card could
+    // do on 5 GHz; the exclusive card runs, on channel 6 and at its Wi-Fi's
+    // cost.
+    let settings = every_driver(&Fx::new(), false);
+    let shared: Candidate = ("tested-shared", None, Some(&SOCIAL));
+    let exclusive: Candidate = ("tested-exclusive", Some(2412), Some(&[2437]));
+    for (pair, name) in [
+        ([shared, exclusive], "wlan1"),
+        ([exclusive, shared], "wlan0"),
+    ] {
+        let caps = probe_of(&pair, &settings);
+        assert_eq!(caps.station.as_deref(), Some(name), "{caps:?}");
+        assert_eq!(caps.mode, Some(Mode::Exclusive));
+        assert_eq!(caps.missing, [], "{caps:?}");
+    }
+}
+
+#[test]
+fn a_card_that_cant_run_never_comes_before_one_that_can() {
+    // Every status and mode, with Wi-Fi off, on a social channel and on
+    // another, on a card that can't be read, may transmit nowhere, only on
+    // 6, or everywhere.
+    let mut all: Vec<Candidate> = Vec::new();
+    for driver in DRIVERS {
+        for link in [None, Some(5220), Some(5180)] {
+            for freqs in [None, Some(&[][..]), Some(&[2437][..]), Some(&SOCIAL[..])] {
+                all.push((driver, link, freqs));
+            }
+        }
+    }
+    let fx = Fx::new();
+    let mut one_runs = 0;
+    for allow_untested in [false, true] {
+        let settings = every_driver(&fx, allow_untested);
+        let runs: Vec<bool> = all
+            .iter()
+            .map(|card| probe_of(&[*card], &settings).missing.is_empty())
+            .collect();
+        for (a, a_runs) in all.iter().zip(&runs) {
+            for (b, b_runs) in all.iter().zip(&runs) {
+                let caps = probe_of(&[*a, *b], &settings);
+                assert_eq!(
+                    caps.missing.is_empty(),
+                    *a_runs || *b_runs,
+                    "{a:?} and {b:?}, allow_untested = {allow_untested}: {caps:?}"
+                );
+                one_runs += usize::from(*a_runs != *b_runs);
+            }
+        }
+    }
+    // Enough of the pairs had one card that runs and one that doesn't.
+    assert!(one_runs > 10_000, "{one_runs}");
+}
+
+#[test]
+fn the_order_of_preference_among_cards() {
+    // Best first: whether it can run, then how well it's tested, then
+    // whether Wi-Fi stays up, then 5 GHz.
+    let order: [Candidate; 10] = [
+        // Beside Wi-Fi, on its channel 44.
+        ("tested-shared", Some(5220), Some(&SOCIAL)),
+        // Beside Wi-Fi, on a channel 6 of its own.
+        ("tested-concurrent", Some(5180), Some(&[2437])),
+        // In place of Wi-Fi, on 44.
+        ("tested-exclusive", Some(5180), Some(&SOCIAL)),
+        // In place of Wi-Fi, on 6.
+        ("tested-active-monitor", Some(5180), Some(&[2437])),
+        // No Wi-Fi to lose, on 44, but untested.
+        ("untested-exclusive", None, Some(&SOCIAL)),
+        ("untested-shared", Some(2437), Some(&SOCIAL)),
+        ("broken-active-monitor", None, Some(&SOCIAL)),
+        // None of these runs: no Wi-Fi to share, no channel to transmit on,
+        // Wi-Fi on a channel that isn't AWDL's.
+        ("tested-shared", None, Some(&SOCIAL)),
+        ("tested-exclusive", Some(5180), Some(&[])),
+        ("untested-shared", Some(5180), Some(&SOCIAL)),
+    ];
+    let settings = every_driver(&Fx::new(), true);
+    for (i, better) in order.iter().enumerate() {
+        for worse in &order[i + 1..] {
+            for (pair, name) in [([*better, *worse], "wlan0"), ([*worse, *better], "wlan1")] {
+                let station = probe_of(&pair, &settings).station;
+                assert_eq!(station.as_deref(), Some(name), "{better:?} over {worse:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn of_equal_cards_the_first_interface() {
+    let settings = every_driver(&Fx::new(), false);
+    let idle: Candidate = ("tested-exclusive", None, Some(&SOCIAL));
+    let connected: Candidate = ("tested-exclusive", Some(5180), Some(&SOCIAL));
+    let chosen = |cards: &[Candidate]| probe_of(cards, &settings).station.unwrap();
+    assert_eq!(chosen(&[idle, idle, idle]), "wlan0");
+    assert_eq!(chosen(&[connected, idle, idle]), "wlan1");
+    assert_eq!(chosen(&[connected, connected, connected]), "wlan0");
 }
 
 // spec: AWDL-2, NET-1
