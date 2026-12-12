@@ -20,6 +20,7 @@ mod bluez;
 mod capture;
 mod doctor;
 mod json;
+mod notify;
 mod radio;
 mod test_card;
 mod wifi;
@@ -131,5 +132,12 @@ mod cli_tests {
         }
         assert!(Cli::try_parse_from(["owly", "receive", "--json", "--accept"]).is_ok());
         assert!(Cli::try_parse_from(["owly", "receive", "--accept"]).is_ok());
+    }
+
+    #[test]
+    fn notifications_are_for_the_interactive_receiver() {
+        assert!(Cli::try_parse_from(["owly", "receive", "--notify"]).is_ok());
+        assert!(Cli::try_parse_from(["owly", "receive", "--notify", "--accept"]).is_ok());
+        assert!(Cli::try_parse_from(["owly", "receive", "--notify", "--json"]).is_err());
     }
 }

@@ -31,6 +31,7 @@ use tokio::io::AsyncBufReadExt;
 
 use crate::bluez::{BluezAdvertiser, Registration};
 use crate::json::{self, Event as JsonEvent};
+use crate::notify::{Notifier, Toast, sanitize_text};
 
 /// Apple's receivers listen here (MDNS-1), and an AWDL peer with no mDNS
 /// is tried here (DISC-5).
@@ -69,6 +70,10 @@ pub struct ReceiveArgs {
     /// Accept every request without asking (ASK-3).
     #[arg(long)]
     accept: bool,
+    /// Show desktop notifications over D-Bus (Accept/Decline prompts when interactive, plus transfer results).
+    /// Not with --json, whose reader shows its own.
+    #[arg(long, conflicts_with = "json")]
+    notify: bool,
     /// Don't announce over mDNS, for when another responder does.
     #[arg(long)]
     no_mdns: bool,
@@ -669,6 +674,48 @@ async fn browse_receivers(
     }
 }
 
+/// Where the answer to a request came from.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Terminal(bool),
+    Notification(bool),
+    TimedOut,
+}
+
+/// Waits until `deadline` for a line at the terminal or a button of the
+/// notification, whichever comes first. A notification that closes unanswered
+/// leaves the terminal asking, and a terminal that's closed leaves the
+/// notification, while there is one.
+async fn answer<R>(
+    stdin: &mut tokio::io::Lines<R>,
+    mut toast: Option<Toast>,
+    deadline: tokio::time::Instant,
+) -> Answer
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut stdin_open = true;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => return Answer::TimedOut,
+            line = stdin.next_line(), if stdin_open => match line {
+                Ok(Some(line)) => return Answer::Terminal(line.trim().eq_ignore_ascii_case("y")),
+                Ok(None) if toast.is_some() => stdin_open = false,
+                Ok(None) | Err(_) => return Answer::Terminal(false),
+            },
+            decision = async {
+                match toast.as_mut() {
+                    Some(toast) => toast.answer().await,
+                    None => std::future::pending().await,
+                }
+            }, if toast.is_some() => match decision {
+                Some(yes) => return Answer::Notification(yes),
+                None => toast = None,
+            },
+        }
+    }
+}
+
 async fn run_receiver(
     iface: &Interface,
     name: String,
@@ -679,10 +726,22 @@ async fn run_receiver(
         dir,
         port,
         accept,
+        notify,
         no_mdns,
         flags,
         ..
     } = args;
+    let notifier = if notify {
+        match Notifier::connect().await {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("not sending desktop notifications: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
@@ -766,28 +825,63 @@ async fn run_receiver(
                     request.accept();
                     continue;
                 }
+                // ASK-2: the receiver declines by itself after 15 s, counted
+                // from here. The terminal asks at once: the notification
+                // daemon is never waited for.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                let toast = notifier.as_ref().map(|n| {
+                    n.prompt(
+                        &request.ask.sender_computer_name,
+                        &request.ask.sender_model_name,
+                        &request.ask.offer,
+                        deadline,
+                    )
+                });
                 eprint!("accept? [y/N] ");
-                // ASK-2: the receiver declines by itself after 15 s.
-                let answer = tokio::time::timeout(Duration::from_secs(15), stdin.next_line()).await;
-                match answer {
-                    Ok(Ok(Some(line))) if line.trim().eq_ignore_ascii_case("y") => request.accept(),
-                    Ok(_) => request.decline(),
-                    Err(_) => eprintln!("\ntimed out"),
+                match answer(&mut stdin, toast, deadline).await {
+                    Answer::Terminal(true) => request.accept(),
+                    Answer::Terminal(false) => request.decline(),
+                    Answer::Notification(true) => {
+                        eprintln!("accepted (notification)");
+                        request.accept();
+                    }
+                    Answer::Notification(false) => {
+                        eprintln!("declined (notification)");
+                        request.decline();
+                    }
+                    Answer::TimedOut => eprintln!("\ntimed out"),
                 }
             }
             ReceiverEvent::Withdrawn { .. } => eprintln!("the request was withdrawn"),
             // SEC-4: shown, never opened.
             ReceiverEvent::Urls { urls, .. } => {
-                for u in urls {
+                for u in &urls {
                     println!("{u:?}");
+                }
+                if let Some(n) = &notifier {
+                    let first = urls.first().map_or("", String::as_str);
+                    n.notify_info("AirDrop link received", first, Duration::from_secs(5));
                 }
             }
             ReceiverEvent::Received { paths, .. } => {
-                for p in paths {
+                for p in &paths {
                     println!("{}", p.display());
                 }
+                if let Some(n) = &notifier {
+                    let body = crate::notify::format_received_summary(&paths);
+                    n.notify_info("AirDrop received", &body, Duration::from_secs(5));
+                }
             }
-            ReceiverEvent::Failed { reason, .. } => eprintln!("transfer failed: {reason}"),
+            ReceiverEvent::Failed { reason, .. } => {
+                eprintln!("transfer failed: {reason}");
+                if let Some(n) = &notifier {
+                    n.notify_info(
+                        "AirDrop failed",
+                        &sanitize_text(&reason, 200),
+                        Duration::from_secs(5),
+                    );
+                }
+            }
         }
     }
     // A detached responder would be killed with the runtime before its
@@ -840,5 +934,78 @@ mod tests {
             no_peer(Some("Jane"), &others),
             r#"no AWDL peer answered as "Jane"; "Jane's iPhone", "Sam's Mac" did"#
         );
+    }
+
+    const ASK_TIMEOUT: Duration = Duration::from_secs(15);
+
+    /// A terminal: what's written to the first half is read as lines from
+    /// the second.
+    fn terminal() -> (
+        tokio::io::DuplexStream,
+        tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>,
+    ) {
+        let (keys, stdin) = tokio::io::duplex(64);
+        (keys, tokio::io::BufReader::new(stdin).lines())
+    }
+
+    /// ASK-2 with a notification daemon that never answers: the terminal's
+    /// answer is taken at once, and with none the 15 s end on time.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_notification_daemon_costs_the_terminal_nothing() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut keys, mut stdin) = terminal();
+        let start = tokio::time::Instant::now();
+
+        let (_silent, toast) = Toast::pending();
+        keys.write_all(b"y\n").await.unwrap();
+        let got = answer(&mut stdin, Some(toast), start + ASK_TIMEOUT).await;
+        assert_eq!(got, Answer::Terminal(true));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        let (_silent, toast) = Toast::pending();
+        let got = answer(&mut stdin, Some(toast), start + ASK_TIMEOUT).await;
+        assert_eq!(got, Answer::TimedOut);
+        assert_eq!(start.elapsed(), ASK_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_notification_answers_and_one_that_closes_leaves_the_terminal() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut keys, mut stdin) = terminal();
+        let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
+
+        let (button, toast) = Toast::pending();
+        button.send(true).unwrap();
+        let got = answer(&mut stdin, Some(toast), deadline).await;
+        assert_eq!(got, Answer::Notification(true));
+
+        // Dismissed, expired or failed: the terminal is still asking.
+        let (button, toast) = Toast::pending();
+        drop(button);
+        keys.write_all(b"n\n").await.unwrap();
+        let got = answer(&mut stdin, Some(toast), deadline).await;
+        assert_eq!(got, Answer::Terminal(false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_terminal_declines_unless_a_notification_can_answer() {
+        let (keys, mut stdin) = terminal();
+        drop(keys);
+        let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
+
+        assert_eq!(
+            answer(&mut stdin, None, deadline).await,
+            Answer::Terminal(false)
+        );
+
+        let (button, toast) = Toast::pending();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            button.send(false).unwrap();
+        });
+        let got = answer(&mut stdin, Some(toast), deadline).await;
+        assert_eq!(got, Answer::Notification(false));
     }
 }
