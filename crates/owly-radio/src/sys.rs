@@ -68,10 +68,28 @@ pub trait Ops: Send + Sync {
     fn leave_ibss(&self, iface: &str) -> io::Result<()>;
     /// Starts a P2P group owner on `freq` (HT20), beaconing as `mac`.
     fn start_go(&self, iface: &str, freq: u32, mac: MacAddr) -> io::Result<()>;
+    /// Registers an AWDL peer as an authorized HT20 station on a P2P group
+    /// owner.
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16) -> io::Result<()> {
+        let _ = (iface, mac, aid);
+        Ok(())
+    }
+    /// Removes a peer station from a P2P group owner.
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()> {
+        let _ = (iface, mac);
+        Ok(())
+    }
     /// Sets `/proc/sys/<key>`, with `key` in slashes.
     fn sysctl(&self, key: &str, value: &str) -> io::Result<()>;
     /// mt76's debugfs directory for this wiphy.
     fn mt76_dir(&self, phy: &str) -> PathBuf;
+    /// iwlmvm's per-interface debugfs directory on this wiphy.
+    fn iwlmvm_vif_dir(&self, phy: &str, iface: &str) -> PathBuf {
+        Path::new("/sys/kernel/debug/ieee80211")
+            .join(phy)
+            .join(format!("netdev:{iface}"))
+            .join("iwlmvm")
+    }
     fn read(&self, path: &Path) -> Option<String>;
     fn write(&self, path: &Path, value: &str) -> io::Result<()>;
 
@@ -294,6 +312,14 @@ impl Ops for System {
         Nl80211::open()?.start_go(self.ifindex(iface)?, freq, mac)
     }
 
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16) -> io::Result<()> {
+        Nl80211::open()?.add_station(self.ifindex(iface)?, mac, aid)
+    }
+
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()> {
+        Nl80211::open()?.del_station(self.ifindex(iface)?, mac)
+    }
+
     fn sysctl(&self, key: &str, value: &str) -> io::Result<()> {
         fs::write(Path::new("/proc/sys").join(key), value)
     }
@@ -306,6 +332,18 @@ impl Ops for System {
             let _ = self.run("mount", &["-t", "debugfs", "none", "/sys/kernel/debug"]);
         }
         debug.join("ieee80211").join(phy).join("mt76")
+    }
+
+    fn iwlmvm_vif_dir(&self, phy: &str, iface: &str) -> PathBuf {
+        let debug = Path::new("/sys/kernel/debug");
+        if !debug.join("ieee80211").exists() {
+            let _ = self.run("mount", &["-t", "debugfs", "none", "/sys/kernel/debug"]);
+        }
+        debug
+            .join("ieee80211")
+            .join(phy)
+            .join(format!("netdev:{iface}"))
+            .join("iwlmvm")
     }
 
     fn read(&self, path: &Path) -> Option<String> {

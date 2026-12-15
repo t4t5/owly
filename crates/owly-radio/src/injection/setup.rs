@@ -44,6 +44,8 @@ pub(crate) struct Prepared {
 pub(crate) struct Beside {
     pub station: String,
     pub freq: u32,
+    /// Register valid AWDL peers as stations on the GO (`go_stations` quirk).
+    pub go_stations: bool,
 }
 
 /// Sets the radio up in the station's mode. Undoes what it did if a step
@@ -203,6 +205,21 @@ impl Setup<'_> {
             .ok_or_else(|| {
                 Error::no_radio("Couldn't start the P2P group owner on any of AirDrop's channels.")
             })?;
+        // AWDL frames bypass the GO's netdev RX path (they carry AWDL's BSSID
+        // and go to the monitor), so iwlmvm's traffic monitor sees no RX on the
+        // GO and starves its MCC dynamic quota. Marking the GO low-latency
+        // keeps it scheduled alongside the connected station.
+        if self.station.quirk.iwlmvm_low_latency {
+            let path = ops
+                .iwlmvm_vif_dir(&self.station.phy, GO)
+                .join("low_latency");
+            if let Err(e) = ops.write(&path, "1") {
+                tracing::debug!(
+                    "couldn't enable iwlmvm low_latency at {}: {e}",
+                    path.display()
+                );
+            }
+        }
         self.monitor(Kind::Monitor { active: false }, mac)?;
         let channel = social_channel(freq).expect("a social channel");
         tracing::info!(
@@ -217,6 +234,7 @@ impl Setup<'_> {
         prepared.beside = Some(Beside {
             station: name,
             freq: station_freq,
+            go_stations: self.station.quirk.go_stations,
         });
         Ok(prepared)
     }

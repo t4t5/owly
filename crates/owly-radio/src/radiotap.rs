@@ -121,9 +121,25 @@ pub fn rx_header(freq: Option<u16>, rssi: Option<i8>) -> Vec<u8> {
 /// A radiotap header for injecting a frame at `rate`, without ACK and
 /// retries when `no_ack`, as legacy wrote it.
 pub fn tx_header(rate: TxRate, no_ack: bool) -> Vec<u8> {
+    tx_header_opts(rate, no_ack, false)
+}
+
+/// Like [`tx_header`], optionally omitting `IEEE80211_RADIOTAP_RATE` for
+/// legacy rates. `iwlwifi`'s `iwl_mvm_get_inject_tx_rate()` forgets to add
+/// `IWL_FIRST_OFDM_RATE` for 5 GHz legacy rate indices, turning injected
+/// 6-18 Mbit/s frames into invalid 5 GHz CCK frames that firmware drops.
+/// Omitting the rate field lets `iwlmvm` pick a valid 5 GHz OFDM rate (and
+/// hardware rate control for registered peer stations).
+pub fn tx_header_opts(rate: TxRate, no_ack: bool, omit_legacy_rate: bool) -> Vec<u8> {
     let mut present = 0u32;
     let mut fields = Vec::with_capacity(8);
     match rate {
+        TxRate::Legacy(_) if omit_legacy_rate => {
+            if no_ack {
+                present |= 1 << TX_FLAGS;
+                fields.extend_from_slice(&F_TX_NOACK.to_le_bytes());
+            }
+        }
         TxRate::Legacy(r) => {
             present |= 1 << RATE;
             fields.push(r);
@@ -239,5 +255,19 @@ mod tests {
         let mut f = tx_header(TxRate::Ht { mcs: 3, sgi: false }, false);
         f.extend_from_slice(b"x");
         assert_eq!(parse(&f).unwrap().frame, b"x");
+
+        // Omitting legacy rate for iwlwifi 5 GHz keeps TX_FLAGS 2-byte aligned.
+        assert_eq!(
+            tx_header_opts(TxRate::BASIC, false, true),
+            [0, 0, 8, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            tx_header_opts(TxRate::BASIC, true, true),
+            [0, 0, 10, 0, 0, 0x80, 0, 0, 0x08, 0]
+        );
+        assert_eq!(
+            tx_header_opts(TxRate::Ht { mcs: 7, sgi: true }, true, true),
+            tx_header(TxRate::Ht { mcs: 7, sgi: true }, true)
+        );
     }
 }

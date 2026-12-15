@@ -65,6 +65,7 @@ struct FakeOps {
     autoconnect: bool,
     managed: Mutex<BTreeMap<String, bool>>,
     ifaces: Mutex<BTreeMap<String, Iface>>,
+    stations: Mutex<BTreeMap<String, BTreeMap<MacAddr, u16>>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -128,6 +129,7 @@ impl FakeOps {
             autoconnect: true,
             managed: Mutex::new(BTreeMap::new()),
             ifaces: Mutex::new(ifaces),
+            stations: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -328,6 +330,23 @@ impl Ops for FakeOps {
         self.ifaces.lock().unwrap().get_mut(iface).unwrap().freq = Some(freq);
         Ok(())
     }
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16) -> io::Result<()> {
+        self.call(format!("add-sta {iface} {mac} {aid}"));
+        self.stations
+            .lock()
+            .unwrap()
+            .entry(iface.into())
+            .or_default()
+            .insert(mac, aid);
+        Ok(())
+    }
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()> {
+        self.call(format!("del-sta {iface} {mac}"));
+        if let Some(m) = self.stations.lock().unwrap().get_mut(iface) {
+            m.remove(&mac);
+        }
+        Ok(())
+    }
     fn leave_ibss(&self, iface: &str) -> io::Result<()> {
         self.call(format!("leave {iface}"));
         if let Some(i) = self.ifaces.lock().unwrap().get_mut(iface) {
@@ -341,6 +360,9 @@ impl Ops for FakeOps {
     }
     fn mt76_dir(&self, phy: &str) -> PathBuf {
         PathBuf::from(format!("/debug/{phy}/mt76"))
+    }
+    fn iwlmvm_vif_dir(&self, phy: &str, iface: &str) -> PathBuf {
+        PathBuf::from(format!("/debug/{phy}/netdev:{iface}/iwlmvm"))
     }
     fn read(&self, path: &Path) -> Option<String> {
         if path.starts_with("/debug") {
@@ -549,6 +571,13 @@ fn ax211(o: &mut FakeOps) {
         channels: 2,
     }];
     o.ifaces.lock().unwrap().get_mut(STATION).unwrap().freq = Some(5180);
+}
+
+/// Arrow Lake Intel AX211 (8086:7740): 5 GHz concurrent mode with peer STA
+/// registration and iwlmvm low_latency.
+fn ax211_arrow_lake(o: &mut FakeOps) {
+    ax211(o);
+    o.device = Some("8086:7740".into());
 }
 
 /// The MT7612U: an active monitor, 149 first.
@@ -1298,7 +1327,8 @@ async fn concurrent_mode_runs_a_go_beside_the_station() {
     assert_eq!(awdl.radio.channel.0, 6);
     assert_eq!(awdl.radio.presence, Presence::Fixed);
     let calls = fx.ops.calls();
-    // The station is left alone.
+    // The station is left alone; 8086:51f0 neither registers GO peers nor
+    // touches iwlmvm low_latency.
     assert_eq!(
         calls,
         [
@@ -1334,6 +1364,110 @@ async fn concurrent_mode_runs_a_go_beside_the_station() {
     );
     assert_eq!(fx.journal(), None);
     assert_eq!(fx.ops.link_freq(STATION), Some(5180));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn arrow_lake_ax211_runs_5ghz_go_with_stations_and_low_latency() {
+    let fx = Fx::with(ax211_arrow_lake);
+    let peer_tx: Arc<Mutex<Option<watch::Sender<Vec<PeerInfo>>>>> = Arc::default();
+    let peer_tx_for_start = peer_tx.clone();
+    let dir = fx.dir.path().to_path_buf();
+    let started = fx.awdl.clone();
+    let start: StartAwdl = Arc::new(move |monitor, tap, cfg, peers| {
+        assert_eq!((monitor, tap), (MONITOR, "awdl0"));
+        *started.lock().unwrap() = Some((cfg, true));
+        std::fs::write(dir.join("awdl0"), "").unwrap();
+        *peer_tx_for_start.lock().unwrap() = Some(peers);
+        let (_fail, failed) = watch::channel(None);
+        Ok(Box::new(StandIn {
+            dir: dir.clone(),
+            started: started.clone(),
+            failed,
+        }))
+    });
+    let mut backend = Injection::with_awdl(fx.ops.clone(), fx.settings(), start);
+    let link = backend.up().await.unwrap();
+    let mac = link.mac;
+    assert_eq!(fx.awdl().radio.channel.0, 149);
+    assert_eq!(
+        fx.ops.calls(),
+        [
+            format!("add phy0 {GO} P2P-GO"),
+            format!("sysctl net/ipv6/conf/{GO}/disable_ipv6=1"),
+            format!("mac {GO} {mac}"),
+            format!("up {GO}"),
+            format!("go {GO} 5745 {mac}"),
+            format!("write /debug/phy0/netdev:{GO}/iwlmvm/low_latency 1"),
+            format!("add phy0 {MONITOR} monitor"),
+            format!("mac {MONITOR} {mac}"),
+            format!("up {MONITOR}"),
+        ]
+    );
+
+    let mk = |mac: &str| PeerInfo {
+        mac: mac.parse().unwrap(),
+        name: "iPhone".into(),
+        devclass: 2,
+        rssi: None,
+    };
+    let p1 = mk("02:25:00:bb:00:01");
+    let p2 = mk("02:25:00:bb:00:02");
+    let p3 = mk("02:25:00:bb:00:03");
+
+    let send = |list: Vec<PeerInfo>| {
+        peer_tx.lock().unwrap().as_ref().unwrap().send_replace(list);
+    };
+    let wait_for_stations = |expected: &[(MacAddr, u16)]| {
+        let ops = fx.ops.clone();
+        let expected: BTreeMap<MacAddr, u16> = expected.iter().copied().collect();
+        async move {
+            for _ in 0..100 {
+                let cur = ops
+                    .stations
+                    .lock()
+                    .unwrap()
+                    .get(GO)
+                    .cloned()
+                    .unwrap_or_default();
+                if cur == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!(
+                "stations on {GO} did not match {expected:?}, got {:?}",
+                ops.stations.lock().unwrap().get(GO)
+            );
+        }
+    };
+
+    send(vec![p1.clone()]);
+    wait_for_stations(&[(p1.mac, 1)]).await;
+
+    send(vec![p1.clone(), p2.clone()]);
+    wait_for_stations(&[(p1.mac, 1), (p2.mac, 2)]).await;
+
+    // Peer 1 leaves; peer 3 joins and reuses AID 1.
+    send(vec![p2.clone()]);
+    wait_for_stations(&[(p2.mac, 2)]).await;
+
+    send(vec![p2.clone(), p3.clone()]);
+    wait_for_stations(&[(p2.mac, 2), (p3.mac, 1)]).await;
+
+    backend.down().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn arrow_lake_ax211_falls_back_to_exclusive_on_channel_6_when_disconnected() {
+    let fx = Fx::with(ax211_arrow_lake);
+    fx.ops.ifaces.lock().unwrap().get_mut(STATION).unwrap().freq = None;
+    let caps = fx.backend().probe();
+    assert_eq!(caps.mode, Some(Mode::Exclusive));
+    assert_eq!(caps.channel, Some(6));
+    let mut backend = fx.backend();
+    let _link = backend.up().await.unwrap();
+    assert_eq!(fx.awdl().radio.channel.0, 6);
+    backend.down().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

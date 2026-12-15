@@ -58,6 +58,16 @@ pub struct Quirk {
     /// firmware stops sending to its stations from the cell's first beacon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ibss_rejoin_secs: Option<u64>,
+    /// Register each valid AWDL peer as a station on the concurrent P2P
+    /// group owner (`NL80211_CMD_NEW_STATION`), for firmware that drops
+    /// full-size unicast RX from unregistered senders.
+    #[serde(default)]
+    pub go_stations: bool,
+    /// Write `1` to `iwlmvm`'s `low_latency` debugfs file on the concurrent
+    /// P2P group owner so dynamic MCC quota keeps it scheduled alongside the
+    /// connected station.
+    #[serde(default)]
+    pub iwlmvm_low_latency: bool,
     /// Known problems on this hardware, one sentence each, for the person
     /// at the computer. The probe reports them.
     #[serde(default)]
@@ -242,6 +252,13 @@ mod tests {
         assert_eq!(source, Source::Device);
         assert_eq!((q.status, q.mode), (Status::Tested, Mode::Concurrent));
         assert_eq!(q.channels, [6]);
+        assert!(!q.go_stations && !q.iwlmvm_low_latency);
+        // The Arrow Lake AX211 runs concurrently, preferring 5 GHz.
+        let (q, source) = quirks.get("iwlwifi", Some("8086:7740"));
+        assert_eq!(source, Source::Device);
+        assert_eq!((q.status, q.mode), (Status::Tested, Mode::Concurrent));
+        assert_eq!(q.channels, [149, 44, 6]);
+        assert!(q.go_stations && q.iwlmvm_low_latency);
         // The MT7927 runs on the MT7925's driver, but isn't heard.
         let (q, source) = quirks.get("mt7925e", Some("14c3:7927"));
         assert_eq!(source, Source::Device);

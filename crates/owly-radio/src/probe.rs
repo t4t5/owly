@@ -184,6 +184,9 @@ pub fn find_station(ops: &dyn Ops, settings: &Settings) -> Result<Station, Missi
     // mode runs instead, as it did on these cards before.
     if quirk.mode == Mode::Concurrent && ops.link_freq(&name).is_none() {
         quirk.mode = Mode::Exclusive;
+        // Exclusive mode uses the driver's own channel order (for instance,
+        // iwlwifi stays on channel 6 where its ad-hoc cell holds).
+        quirk.channels = settings.quirks.get(&driver, None).0.channels.clone();
         quirk.issues = vec![
             "Wi-Fi isn't connected, so AirDrop runs in exclusive mode. Connected, it runs beside Wi-Fi and keeps it up.".into(),
         ];
