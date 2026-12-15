@@ -241,9 +241,9 @@ impl Setup<'_> {
                 .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()))
         });
 
-        // What to reconnect to afterwards; it has to be read while
-        // connected. NetworkManager has to let go of the station, or it
-        // brings it straight back.
+        // If NetworkManager manages the station, record its current
+        // connection before taking it down and tell NetworkManager to let go
+        // so it does not bring the station straight back.
         let was_managed = ops.nm_managed(&name);
         let connection = was_managed.then(|| ops.nm_connection(&name)).flatten();
         self.record(Step::Station {

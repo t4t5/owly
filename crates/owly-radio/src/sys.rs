@@ -75,7 +75,8 @@ pub trait Ops: Send + Sync {
     fn read(&self, path: &Path) -> Option<String>;
     fn write(&self, path: &Path, value: &str) -> io::Result<()>;
 
-    /// Whether NetworkManager currently manages the interface.
+    /// Whether NetworkManager currently manages the interface. Defaults to
+    /// `true` when `nmcli` is unavailable.
     fn nm_managed(&self, _iface: &str) -> bool {
         true
     }
@@ -326,7 +327,7 @@ impl Ops for System {
             return true;
         };
         // NM_DEVICE_STATE_UNMANAGED = 10; numeric prefix is locale-independent.
-        out.trim().split_whitespace().next() != Some("10")
+        out.split_whitespace().next() != Some("10")
     }
 
     fn set_managed(&self, iface: &str, managed: bool) {

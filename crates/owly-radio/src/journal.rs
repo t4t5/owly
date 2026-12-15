@@ -37,11 +37,13 @@ pub enum Step {
     /// Shared mode, on drivers whose station stops receiving after a monitor
     /// interface goes: reconnect it once one has been deleted.
     Reconnect { station: String },
-    /// The station, taken from NetworkManager and down: give it back, and
-    /// see that it reconnects to `connection`, the one it had.
+    /// The station, taken from NetworkManager and down: give it back and
+    /// reconnect to `connection` when `was_managed` is true.
     Station {
         station: String,
         connection: Option<String>,
+        /// False for stations NetworkManager already left unmanaged: undo
+        /// neither hands them back to NetworkManager nor reconnects them.
         #[serde(default = "default_true")]
         was_managed: bool,
     },
