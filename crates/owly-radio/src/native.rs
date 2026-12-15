@@ -71,12 +71,18 @@ impl Native {
         rtnl.set_up(index, true)?;
 
         let name = tap.to_string();
+        let omit_legacy_rate = cfg.radio.channel.0 > 14
+            && std::fs::read_link(format!("/sys/class/net/{monitor}/device/driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n == "iwlwifi"))
+                .unwrap_or(false);
         let running = driver::spawn(
             cfg,
             move || {
                 let monitor = Monitor {
                     fd: register(air)?,
                     buf: vec![0; 16 * 1024],
+                    omit_legacy_rate,
                 };
                 let tap = Tap {
                     fd: register(tap_fd)?,
@@ -108,6 +114,7 @@ impl Native {
 struct Monitor {
     fd: AsyncFd<OwnedFd>,
     buf: Vec<u8>,
+    omit_legacy_rate: bool,
 }
 
 impl Air for Monitor {
@@ -136,7 +143,7 @@ impl Air for Monitor {
     }
 
     fn send(&mut self, frame: Frame) -> Result<(), Frame> {
-        let mut buf = radiotap::tx_header(frame.rate, frame.no_ack);
+        let mut buf = radiotap::tx_header_opts(frame.rate, frame.no_ack, self.omit_legacy_rate);
         buf.extend_from_slice(&frame.bytes);
         match nix::unistd::write(self.fd.get_ref(), &buf) {
             Ok(_) => Ok(()),

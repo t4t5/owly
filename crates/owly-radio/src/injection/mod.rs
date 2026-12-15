@@ -26,13 +26,14 @@
 
 mod setup;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::radio::{Backend, Capabilities, Error, Link, LinkState, PeerInfo};
+use crate::radio::{Backend, Capabilities, Error, Link, LinkState, MacAddr, PeerInfo};
 
 use crate::config::{CONFIG, Config};
 use crate::journal::Journal;
@@ -264,6 +265,7 @@ impl Injection {
             prepared.hostapd,
             prepared.rejoin,
             prepared.beside,
+            peers.clone(),
             node.failed(),
             stopped,
             state_tx,
@@ -346,15 +348,89 @@ impl Backend for Injection {
     }
 }
 
+/// Tracks AWDL peers registered as stations on the concurrent P2P group owner.
+///
+/// Intel's MLD firmware (such as the Arrow Lake AX211, 8086:7740) drops
+/// full-size unicast RX frames addressed to the GO until the sender is
+/// registered in the firmware's station table (`NL80211_CMD_NEW_STATION`).
+struct GoStations {
+    /// Registered peers and the AID we allocated for them (`None` if the
+    /// station already existed in the kernel with an unknown AID).
+    active: BTreeMap<MacAddr, Option<u16>>,
+}
+
+impl GoStations {
+    const MAX_AID: u16 = 2007;
+
+    fn new() -> Self {
+        GoStations {
+            active: BTreeMap::new(),
+        }
+    }
+
+    fn next_aid(&self) -> Option<u16> {
+        (1..=Self::MAX_AID).find(|aid| !self.active.values().any(|used| *used == Some(*aid)))
+    }
+
+    async fn sync(&mut self, ops: &Arc<dyn Ops>, peers: &[PeerInfo]) {
+        let wanted: BTreeSet<MacAddr> = peers.iter().map(|p| p.mac).collect();
+        let gone: Vec<MacAddr> = self
+            .active
+            .keys()
+            .copied()
+            .filter(|mac| !wanted.contains(mac))
+            .collect();
+        for mac in gone {
+            let ops = ops.clone();
+            let res = tokio::task::spawn_blocking(move || ops.del_station(GO, mac)).await;
+            if let Ok(Err(e)) = res
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                tracing::debug!("couldn't remove peer {mac} from {GO}: {e}");
+            }
+            self.active.remove(&mac);
+        }
+        for mac in wanted {
+            if self.active.contains_key(&mac) {
+                continue;
+            }
+            let Some(aid) = self.next_aid() else {
+                tracing::warn!("no free AID left on {GO} for peer {mac}");
+                continue;
+            };
+            let ops = ops.clone();
+            let res = tokio::task::spawn_blocking(move || ops.add_station(GO, mac, aid)).await;
+            match res {
+                Ok(Ok(())) => {
+                    tracing::debug!("registered peer {mac} on {GO} (AID {aid})");
+                    self.active.insert(mac, Some(aid));
+                }
+                Ok(Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    tracing::debug!("peer {mac} already registered on {GO}");
+                    self.active.insert(mac, None);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("couldn't register peer {mac} on {GO}: {e}");
+                }
+                Err(e) => {
+                    tracing::warn!("registering peer {mac} on {GO} failed: {e}");
+                }
+            }
+        }
+    }
+}
+
 /// Watches AWDL, the monitor interface, hostapd and a concurrent session's
 /// station until told to stop, and reports the first of them to fail as the
 /// link lost; `awdl0` lasts as long as AWDL does. Hands hostapd back, for
 /// reaping once the journal has stopped it.
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
     ops: Arc<dyn Ops>,
     mut hostapd: Option<Child>,
     rejoin: Option<(String, u32, Duration)>,
     beside: Option<Beside>,
+    mut peers: watch::Receiver<Vec<PeerInfo>>,
     mut failed: watch::Receiver<Option<String>>,
     mut stopped: watch::Receiver<bool>,
     state: watch::Sender<LinkState>,
@@ -365,6 +441,14 @@ async fn supervise(
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t
     });
+    let mut go_stations = beside
+        .as_ref()
+        .filter(|b| b.go_stations)
+        .map(|_| GoStations::new());
+    if let Some(stations) = go_stations.as_mut() {
+        let initial = peers.borrow_and_update().clone();
+        stations.sync(&ops, &initial).await;
+    }
     let mut unanswered = 0;
     let lost = |why: String| {
         tracing::warn!("link lost: {why}");
@@ -379,6 +463,12 @@ async fn supervise(
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
+            Ok(()) = peers.changed(), if go_stations.is_some() => {
+                if let Some(stations) = go_stations.as_mut() {
+                    let current = peers.borrow_and_update().clone();
+                    stations.sync(&ops, &current).await;
+                }
+            }
             Ok(()) = failed.changed() => {
                 if let Some(why) = failed.borrow_and_update().clone() {
                     lost(why);

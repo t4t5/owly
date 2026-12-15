@@ -18,6 +18,8 @@ const CMD_SET_INTERFACE: u8 = 6;
 const CMD_NEW_INTERFACE: u8 = 7;
 const CMD_DEL_INTERFACE: u8 = 8;
 const CMD_START_AP: u8 = 15;
+const CMD_NEW_STATION: u8 = 19;
+const CMD_DEL_STATION: u8 = 20;
 const CMD_REQ_SET_REG: u8 = 27;
 const CMD_GET_REG: u8 = 31;
 const CMD_JOIN_IBSS: u8 = 43;
@@ -34,8 +36,12 @@ const ATTR_BEACON_INTERVAL: u16 = 12;
 const ATTR_DTIM_PERIOD: u16 = 13;
 const ATTR_BEACON_HEAD: u16 = 14;
 const ATTR_BEACON_TAIL: u16 = 15;
+const ATTR_STA_AID: u16 = 16;
+const ATTR_STA_LISTEN_INTERVAL: u16 = 18;
+const ATTR_STA_SUPPORTED_RATES: u16 = 19;
 const ATTR_WIPHY_BANDS: u16 = 22;
 const ATTR_MNTR_FLAGS: u16 = 23;
+const ATTR_HT_CAPABILITY: u16 = 31;
 const ATTR_SUPPORTED_IFTYPES: u16 = 32;
 const ATTR_REG_ALPHA2: u16 = 33;
 const ATTR_BSS_BASIC_RATES: u16 = 36;
@@ -44,6 +50,7 @@ const ATTR_WIPHY_CHANNEL_TYPE: u16 = 39;
 const ATTR_SSID: u16 = 52;
 const ATTR_AUTH_TYPE: u16 = 53;
 const ATTR_FREQ_FIXED: u16 = 60;
+const ATTR_STA_FLAGS2: u16 = 67;
 const ATTR_AP_ISOLATE: u16 = 96;
 const ATTR_INTERFACE_COMBINATIONS: u16 = 120;
 const ATTR_SOFTWARE_IFTYPES: u16 = 121;
@@ -51,6 +58,7 @@ const ATTR_HIDDEN_SSID: u16 = 126;
 const ATTR_FEATURE_FLAGS: u16 = 143;
 const ATTR_CHANNEL_WIDTH: u16 = 159;
 const ATTR_CENTER_FREQ1: u16 = 160;
+const ATTR_STA_CAPABILITY: u16 = 171;
 const ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
 const ATTR_WIPHY_SELF_MANAGED_REG: u16 = 216;
 const ATTR_MLO_LINKS: u16 = 312;
@@ -74,6 +82,8 @@ const CHAN_WIDTH_20: u32 = 1;
 const AUTHTYPE_OPEN_SYSTEM: u32 = 0;
 const HIDDEN_SSID_NOT_IN_USE: u32 = 0;
 const FEATURE_ACTIVE_MONITOR: u32 = 1 << 17;
+const STA_FLAG_AUTHORIZED: u32 = 1 << 1;
+const STA_FLAG_WME: u32 = 1 << 3;
 
 /// An interface type, as nl80211 numbers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -503,6 +513,22 @@ impl Nl80211 {
         self.genl.request(CMD_START_AP, 0, &a).map(drop)
     }
 
+    /// Registers an AWDL peer as an authorized HT20 station on a P2P group
+    /// owner (`aid` in `1..=2007`). Intel's MLD firmware drops full-size
+    /// unicast RX frames addressed to the GO until the sender is in the
+    /// firmware's station table.
+    pub fn add_station(&mut self, ifindex: u32, mac: MacAddr, aid: u16) -> io::Result<()> {
+        let a = go_station_attrs(ifindex, mac, aid);
+        self.genl.request(CMD_NEW_STATION, 0, &a).map(drop)
+    }
+
+    /// Removes a peer station from a P2P group owner.
+    pub fn del_station(&mut self, ifindex: u32, mac: MacAddr) -> io::Result<()> {
+        let mut a = Attrs::new();
+        a.u32(ATTR_IFINDEX, ifindex).bytes(ATTR_MAC, &mac.0);
+        self.genl.request(CMD_DEL_STATION, 0, &a).map(drop)
+    }
+
     /// Drops a station's association.
     pub fn disconnect(&mut self, ifindex: u32) -> io::Result<()> {
         let mut a = Attrs::new();
@@ -530,6 +556,41 @@ const GO_SSID: &[u8] = b"DIRECT-owly";
 
 /// 6, 12 and 24 Mbit/s, in 500 kbit/s units. A P2P group sends no CCK.
 const GO_BASIC_RATES: [u8; 3] = [12, 24, 48];
+
+/// All OFDM rates (6-54 Mbit/s), in 500 kbit/s units, for a GO's peer station.
+const GO_STA_RATES: [u8; 8] = [12, 18, 24, 36, 48, 72, 96, 108];
+
+/// Attributes for `NL80211_CMD_NEW_STATION` on a P2P group owner: authorized
+/// WME station with OFDM rates and two-stream HT20 capabilities.
+fn go_station_attrs(ifindex: u32, mac: MacAddr, aid: u16) -> Attrs {
+    // struct nl80211_sta_flag_update { u32 mask; u32 set; }.
+    // Leaving AUTHENTICATED and ASSOCIATED out of `mask` lets cfg80211 set
+    // them automatically for drivers with or without FULL_AP_CLIENT_STATE.
+    let flags = STA_FLAG_AUTHORIZED | STA_FLAG_WME;
+    let mut flags2 = [0u8; 8];
+    flags2[..4].copy_from_slice(&flags.to_ne_bytes());
+    flags2[4..8].copy_from_slice(&flags.to_ne_bytes());
+
+    // HT capabilities (26 bytes): LDPC, SMPS disabled, Short GI 20 MHz
+    // (0x002d), A-MPDU params 0x1b (64 KB, 8 us), two-stream MCS 0-15.
+    let mut ht_cap = [0u8; 26];
+    ht_cap[0..2].copy_from_slice(&0x002du16.to_le_bytes());
+    ht_cap[2] = 0x1b;
+    ht_cap[3] = 0xff;
+    ht_cap[4] = 0xff;
+
+    let mut a = Attrs::new();
+    a.u32(ATTR_IFINDEX, ifindex)
+        .bytes(ATTR_MAC, &mac.0)
+        .u16(ATTR_STA_AID, aid)
+        .u16(ATTR_STA_LISTEN_INTERVAL, 1)
+        .bytes(ATTR_STA_SUPPORTED_RATES, &GO_STA_RATES)
+        .bytes(ATTR_HT_CAPABILITY, &ht_cap)
+        .bytes(ATTR_STA_FLAGS2, &flags2)
+        // ESS, short preamble, short slot time, matching `go_beacon`.
+        .u16(ATTR_STA_CAPABILITY, 0x0421);
+    a
+}
 
 /// A P2P group owner's beacon on `channel`: the part before the TIM, and
 /// the part after it, as `NL80211_CMD_START_AP` takes them. OFDM rates only,
@@ -604,6 +665,35 @@ mod tests {
         let (head, tail) = go_beacon(mac, 44);
         assert_eq!(elements(&head[36..]).unwrap(), [0, 1], "no DS on 5 GHz");
         assert_eq!(tail[2 + 26 + 2], 44, "HT operation's primary channel");
+    }
+
+    #[test]
+    fn a_go_station_carries_authorized_ht20_attributes() {
+        let mac: MacAddr = "02:25:00:bb:00:01".parse().unwrap();
+        let a = go_station_attrs(9, mac, 3);
+        assert_eq!(
+            attr(&a.0, ATTR_IFINDEX).and_then(as_u32),
+            Some(9),
+            "ifindex"
+        );
+        assert_eq!(attr(&a.0, ATTR_MAC), Some(&mac.0[..]));
+        assert_eq!(
+            attr(&a.0, ATTR_STA_AID).and_then(crate::netlink::as_u16),
+            Some(3)
+        );
+        assert_eq!(
+            attr(&a.0, ATTR_STA_SUPPORTED_RATES),
+            Some(&GO_STA_RATES[..])
+        );
+        let ht = attr(&a.0, ATTR_HT_CAPABILITY).unwrap();
+        assert_eq!(ht.len(), 26);
+        assert_eq!(u16::from_le_bytes([ht[0], ht[1]]), 0x002d);
+        assert_eq!(ht[2], 0x1b);
+        assert_eq!(&ht[3..5], &[0xff, 0xff]);
+        let flags2 = attr(&a.0, ATTR_STA_FLAGS2).unwrap();
+        let expected = STA_FLAG_AUTHORIZED | STA_FLAG_WME;
+        assert_eq!(as_u32(&flags2[..4]), Some(expected));
+        assert_eq!(as_u32(&flags2[4..8]), Some(expected));
     }
 
     fn monitor_flags(kind: Kind, new: bool) -> Option<Vec<u8>> {
