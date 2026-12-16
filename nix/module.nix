@@ -85,7 +85,7 @@ in
     };
 
     environment.etc."owly/drivers.toml" = lib.mkIf (cfg.driversSettings != { }) {
-      source = toml.generate "radio.toml" cfg.driversSettings;
+      source = toml.generate "drivers.toml" cfg.driversSettings;
     };
 
     networking.networkmanager.unmanaged = map (i: "interface-name:${i}") ifaces;
