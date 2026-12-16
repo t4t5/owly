@@ -42,6 +42,15 @@ in
       description = "/etc/owly/radio.toml: how the radio is set up on this machine. See crates/owly-radio/src/config.rs for the keys.";
     };
 
+    driversSettings = lib.mkOption {
+      inherit (toml) type;
+      default = { };
+      example = {
+        drivers.mt7925e.mode = "exclusive";
+      };
+      description = "/etc/owly/drivers.toml: what Owly knows about each Wi-Fi driver that it can't probe for. This overrides crates/owly-radio/drivers.toml";
+    };
+
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -73,6 +82,10 @@ in
 
     environment.etc."owly/radio.toml" = lib.mkIf (cfg.settings != { }) {
       source = toml.generate "radio.toml" cfg.settings;
+    };
+
+    environment.etc."owly/drivers.toml" = lib.mkIf (cfg.driversSettings != { }) {
+      source = toml.generate "radio.toml" cfg.driversSettings;
     };
 
     networking.networkmanager.unmanaged = map (i: "interface-name:${i}") ifaces;
