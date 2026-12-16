@@ -18,7 +18,7 @@ use std::time::Duration;
 use super::archive::compress::Compressor;
 use super::archive::extract::{self, Allowed, RelPath, Rules};
 use super::archive::{self, Unpacked, Unpacker};
-use super::http::{self, BodyDecoder, RequestHead};
+use super::http::{self, BodyDecoder, BodyKind, RequestHead};
 use super::messages::{
     AskRequest, AskResponse, DiscoverRequest, DiscoverResponse, Offer, STATUS_EVERYONE,
 };
@@ -27,8 +27,9 @@ use super::plist;
 /// ASK-2: how long a prompt holds `/Ask` open.
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long to keep reading a body that's still arriving after its archive
-/// completed, before closing (UP-11).
+/// How long to keep reading a request that's still arriving after its
+/// answer, before closing: once its archive completed (UP-11), or after an
+/// error (SEC-8).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
@@ -138,7 +139,8 @@ enum State {
     Finishing {
         body: Option<BodyDecoder>,
     },
-    /// The response is out; reading what's left of the body before closing.
+    /// The response is out; reading what's left of the request before
+    /// closing.
     Draining(BodyDecoder),
     Closed,
 }
@@ -295,18 +297,22 @@ impl Connection {
         self.events.push_back(Event::Transmit(bytes));
     }
 
+    // Whatever the state: `step` parks it at `Closed` while an arm runs.
     fn close(&mut self) {
-        if !matches!(self.state, State::Closed) {
-            self.state = State::Closed;
-            self.input = Vec::new();
-            self.events.push_back(Event::Close);
-        }
+        self.state = State::Closed;
+        self.input = Vec::new();
+        self.events.push_back(Event::Close);
     }
 
-    /// Answers with an error status and closes (SEC-8).
+    /// Answers with an error status (SEC-8), then drains what's left of the
+    /// request before closing: closing on a sender that's still sending
+    /// resets it, which can lose the answer (RFC 9112 §9.6).
     fn fail(&mut self, status: u16) {
         self.transmit(http::response(status, &[("Connection", "close")], b""));
-        self.close();
+        let rest = BodyDecoder::new(BodyKind::UntilClose, u64::MAX, &self.config.limits.http)
+            .expect("no size limit");
+        self.events.push_back(Event::SetTimer(Some(DRAIN_TIMEOUT)));
+        self.state = State::Draining(rest);
     }
 
     /// Makes what progress the input allows. False when stuck.
@@ -356,9 +362,6 @@ impl Connection {
                     }
                 }
                 self.events.push_back(Event::SetTimer(None));
-                // Out of `step`'s `Closed` placeholder, or `close` would queue
-                // nothing and the driver would wait out its idle timeout.
-                self.state = State::Draining(decoder);
                 self.close();
                 true
             }
@@ -780,7 +783,7 @@ mod tests {
         let mut connection = prompting();
         connection.decline();
         assert!(prompt_answer(&mut connection).starts_with(b"HTTP/1.1 401 Unauthorized\r\n"));
-        assert!(matches!(connection.state, State::Closed));
+        assert!(matches!(connection.state, State::Draining(_)));
     }
 
     // spec: ASK-2
@@ -789,7 +792,49 @@ mod tests {
         let mut connection = prompting();
         connection.timeout();
         assert!(prompt_answer(&mut connection).starts_with(b"HTTP/1.1 401 Unauthorized\r\n"));
-        assert!(matches!(connection.state, State::Closed));
+        assert!(matches!(connection.state, State::Draining(_)));
+    }
+
+    // spec: SEC-8
+    #[test]
+    fn an_error_answer_closes_once_the_sender_stops() {
+        let ask = plist::to_bytes(&offered(&[("photo.jpg", "../photo.jpg", false)]));
+        let mut bad_ask = format!(
+            "POST /Ask HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            ask.len()
+        )
+        .into_bytes();
+        bad_ask.extend_from_slice(&ask);
+        let requests: [&[u8]; 5] = [
+            b"POST /Ask HTTP/1.0\r\n\r\n",
+            b"POST /Hello HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+            b"POST /Discover HTTP/1.1\r\nContent-Length: 3\r\n\r\nbad",
+            &bad_ask,
+            b"POST /Upload HTTP/1.1\r\nContent-Length: 4\r\n\r\n",
+        ];
+        for request in requests {
+            let request_text = String::from_utf8_lossy(request);
+            for sender_closes in [true, false] {
+                let mut connection = Connection::new(Arc::new(Config::new("Receiver")));
+                connection.receive(request);
+                let answer: Vec<_> = std::iter::from_fn(|| connection.poll()).collect();
+                assert!(
+                    matches!(&answer[..], [Event::Transmit(response), Event::SetTimer(Some(t))]
+                        if response.starts_with(b"HTTP/1.1 400 ") && *t == DRAIN_TIMEOUT),
+                    "{request_text:?}: {answer:?}"
+                );
+                // What's still arriving is read and dropped.
+                connection.receive(b"more");
+                assert_eq!(connection.poll(), None, "{request_text:?}");
+                if sender_closes {
+                    connection.receive_eof();
+                } else {
+                    connection.timeout();
+                }
+                let rest: Vec<_> = std::iter::from_fn(|| connection.poll()).collect();
+                assert_eq!(rest.last(), Some(&Event::Close), "{request_text:?}");
+            }
+        }
     }
 
     // spec: ASK-5, SEC-1
