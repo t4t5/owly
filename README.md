@@ -67,6 +67,25 @@ sudo dnf install ./owly-*.x86_64.rpm    # Fedora 44 and newer
 </details>
 
 <details>
+<summary>GNOME</summary>
+
+[TuxDrop](https://github.com/antonin-biernacki/tuxdrop) adds AirDrop to GNOME on top of Owly: a Quick Settings toggle, notifications to accept files, and sending from the right-click menu of Files or from the clipboard.
+
+Install Owly as above, then download TuxDrop's package from its [releases page](https://github.com/antonin-biernacki/tuxdrop/releases) and run:
+
+```sh
+sudo dnf install ./tuxdrop-*.x86_64.rpm     # Fedora
+sudo apt install ./tuxdrop_*_amd64.deb      # Debian/Ubuntu
+sudo pacman -U ./tuxdrop-*.pkg.tar.zst      # Arch
+```
+
+Then log out and back in.
+
+For any problem with TuxDrop, open an issue on [its own repo](https://github.com/antonin-biernacki/tuxdrop/issues).
+
+</details>
+
+<details>
 <summary>From source</summary>
 
 Requires Rust 1.88 or newer:
