@@ -445,7 +445,13 @@ pub fn put_ht_capabilities(out: &mut Vec<u8>, ht: &HtCapabilities) {
         v.le16(0);
         v.le16(ht.capabilities);
         v.u8(ht.ampdu_params);
-        v.u8(ht.rx_mcs as u8);
+        if ht.rx_mcs > 0xffff {
+            v.le32(ht.rx_mcs);
+        } else if ht.rx_mcs > 0xff {
+            v.le16(ht.rx_mcs as u16);
+        } else {
+            v.u8(ht.rx_mcs as u8);
+        }
         v.le16(0);
     });
 }
@@ -577,6 +583,31 @@ mod tests {
         // election v2 40, service 9, HT 8, ARPA 4 + name, data path 15,
         // version 2.
         assert_eq!(lens, vec![73, 21, 41, 40, 9, 8, 8, 15, 2]);
+    }
+
+    #[test]
+    fn multi_stream_ht_capabilities_round_trip() {
+        let cases = [
+            (0x0000_00ff_u32, 8),
+            (0x0000_ffff_u32, 9),
+            (0x00ff_ffff_u32, 11),
+            (0xffff_ffff_u32, 11),
+            (0x817e_3c5a_u32, 11),
+        ];
+        for (rx_mcs, expected_len) in cases {
+            let ht = HtCapabilities {
+                capabilities: 0x11ce,
+                ampdu_params: 0x1b,
+                rx_mcs,
+            };
+            let mut out = Vec::new();
+            put_ht_capabilities(&mut out, &ht);
+            let raw = tlvs(&out).next().unwrap().unwrap();
+            assert_eq!(raw.kind, kind::HT_CAPABILITIES);
+            assert_eq!(raw.value.len(), expected_len);
+            let parsed = Advert::parse(&out).unwrap();
+            assert_eq!(parsed.ht, Some(ht));
+        }
     }
 
     // spec: AWDL-5
