@@ -58,6 +58,16 @@ pub struct Quirk {
     /// firmware stops sending to its stations from the cell's first beacon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ibss_rejoin_secs: Option<u64>,
+    /// Tag monitor-injected frames with `ETH_P_PAE` (`0x888e`) so mac80211's
+    /// control-port path sets `IEEE80211_TX_CTL_USE_MINRATE` (giving stock
+    /// `mt7921e` `MT_TXD2_FIX_RATE` OFDM on 5 GHz instead of 1 Mbit/s CCK).
+    #[serde(default)]
+    pub tx_pae_fixrate: bool,
+    /// Register each valid AWDL peer as an unauthorized station (`AUTHORIZED`
+    /// clear) on exclusive mode's hidden AP interface, giving stock `mt7921e`
+    /// a per-peer hardware WCID instead of its throttled reserved WCID.
+    #[serde(default)]
+    pub ap_peer_sta: bool,
     /// Known problems on this hardware, one sentence each, for the person
     /// at the computer. The probe reports them.
     #[serde(default)]
@@ -178,6 +188,9 @@ impl Quirk {
             return Err("ibss_rejoin_secs must be greater than zero".into());
         }
         self.tx_rate()?;
+        if self.ap_peer_sta && self.mode != Mode::Exclusive {
+            return Err("ap_peer_sta requires exclusive mode".into());
+        }
         Ok(())
     }
 
@@ -322,5 +335,44 @@ mod tests {
         assert!(Quirks::parse(&ok.replace("shared", "active-monitor")).is_ok());
         assert!(Quirks::parse(&format!("{ok}tx_rate = \"mcs4\"\n")).is_ok());
         assert!(Quirks::parse(&format!("{ok}tx_rate = \"mcs16\"\n")).is_err());
+    }
+
+    #[test]
+    fn only_the_mt7922_gets_the_mt7921e_workarounds() {
+        let quirks = packaged();
+        let (q, source) = quirks.get("mt7921e", Some("14c3:0616"));
+        assert_eq!(source, Source::Device);
+        assert_eq!(q.status, Status::Untested);
+        assert_eq!(q.mode, Mode::Exclusive);
+        assert_eq!(q.channels, [149, 44, 6]);
+        assert!(q.mt76_pm_off && q.tx_pae_fixrate && q.ap_peer_sta);
+
+        // The driver's other cards keep their active monitor on 6.
+        for id in [Some("14c3:7961"), Some("14c3:7922"), None] {
+            let (q, source) = quirks.get("mt7921e", id);
+            assert_eq!(source, Source::Driver);
+            assert_eq!(q.mode, Mode::ActiveMonitor);
+            assert_eq!(q.channels, [6]);
+        }
+        for (name, q) in quirks.drivers.iter().chain(&quirks.devices) {
+            if name != "14c3:0616" {
+                assert!(!q.tx_pae_fixrate && !q.ap_peer_sta, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn ap_peer_sta_requires_exclusive_mode() {
+        for mode in ["shared", "active-monitor", "concurrent"] {
+            let result = Quirks::parse(&format!(
+                r#"
+                [drivers.mt7921e]
+                status = "untested"
+                mode = "{mode}"
+                ap_peer_sta = true
+                "#
+            ));
+            assert!(result.is_err(), "{mode} must reject ap_peer_sta");
+        }
     }
 }

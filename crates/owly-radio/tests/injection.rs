@@ -950,6 +950,7 @@ async fn exclusive_mode_runs_a_hidden_ap_without_ad_hoc_mode() {
     // 44 failed; 149 started.
     assert_eq!(fx.awdl().radio.channel.0, 149);
     let conf = std::fs::read_to_string(fx.dir.path().join("hostapd.conf.149")).unwrap();
+    assert!(!conf.contains("basic_rates="), "{conf}");
     for line in [
         "interface=owlyap0",
         "ignore_broadcast_ssid=1",
@@ -1534,5 +1535,55 @@ fn a_dead_holders_process_is_stopped_by_its_step() {
     rt.block_on(fx.backend().recover()).unwrap();
     reaper.join().unwrap().unwrap();
     assert!(!process.alive());
+    assert_eq!(fx.journal(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mt7922_runs_its_hidden_ap_with_a_24_mbit_basic_rate() {
+    // MT7922 (14c3:0616): no ad-hoc mode, and no active monitor on some
+    // kernels (#14, #124).
+    let fx = Fx::with(|o| {
+        o.driver = "mt7921e".into();
+        o.device = Some("14c3:0616".into());
+        let mut w = o.wiphy.lock().unwrap();
+        w.iftypes.retain(|t| *t != IfType::Adhoc);
+        w.active_monitor = false;
+    });
+    let mut settings = fx.settings();
+    settings.allow_untested = true;
+    let mut backend = fx.backend_with(settings);
+
+    let caps = backend.probe();
+    assert_eq!(caps.missing, [], "{caps:?}");
+    assert_eq!(caps.mode, Some(Mode::Exclusive));
+    assert_eq!(caps.channel, Some(149));
+
+    let link = backend.up().await.unwrap();
+    assert_eq!(fx.awdl().radio.channel.0, 149);
+    assert!(fx.awdl().no_ack);
+    let conf = std::fs::read_to_string(fx.dir.path().join("hostapd.conf.149")).unwrap();
+    for line in [
+        "interface=owlyap0",
+        "hw_mode=a",
+        "channel=149",
+        "wmm_enabled=1",
+        "supported_rates=60 90 120 180 240 360 480 540",
+        "basic_rates=240",
+    ] {
+        assert!(conf.lines().any(|l| l == line), "{line} in {conf}");
+    }
+    let calls = fx.ops.calls();
+    assert!(calls.contains(&"write /debug/phy0/mt76/runtime-pm 0".to_string()));
+    assert!(calls.contains(&"write /debug/phy0/mt76/deep-sleep 0".to_string()));
+    assert!(calls.contains(&format!("add phy0 {AP} AP")));
+    assert!(calls.contains(&format!("add phy0 {MONITOR} monitor")));
+
+    backend.down().await.unwrap();
+    let after = fx.since(calls.len());
+    assert!(after.contains(&format!("del {MONITOR}")));
+    assert!(after.contains(&format!("del {AP}")));
+    assert!(after.contains(&"write /debug/phy0/mt76/runtime-pm 1".to_string()));
+    assert!(after.contains(&"write /debug/phy0/mt76/deep-sleep 1".to_string()));
+    assert_eq!(*link.state.borrow(), LinkState::Up);
     assert_eq!(fx.journal(), None);
 }

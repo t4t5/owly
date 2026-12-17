@@ -45,6 +45,13 @@
 #                the driver can LDPC-encode injected frames, for owly-awdl's
 #                rate selection (not used yet)
 #                (default false)
+#   tx_pae_fixrate
+#                inject as EAPOL (ETH_P_PAE), which mac80211 sends at the
+#                lowest basic rate, the hidden AP's 24 Mbit/s on 5 GHz, for
+#                drivers that ignore radiotap's rate (default false)
+#   ap_peer_sta  add each peer to exclusive mode's hidden AP as a station
+#                that is never authorized, for drivers that throttle unicast
+#                to peers without one (default false)
 #   issues       known problems, one sentence each, which the probe reports
 #   notes        the hardware, and what was observed
 
@@ -77,6 +84,15 @@ issues = [
     "This card sends injected unicast at 1 Mbit/s whatever rate is asked for, and not at all on 5 GHz, so discovery and the handshake often stall. Close and reopen the share sheet to retry.",
 ]
 notes = "MediaTek MT7921 (14c3:7961, kernel 7.2.9) and MT7922 (14c3:0616, kernels 6.18 and 7.2.5). No ad-hoc mode. Both ways with an iPhone on channel 6, but not reliably: a full frame at 1 Mbit/s CCK fills most of the one slot in sixteen the phone spends on channel 6. Shared mode fails (https://github.com/t4t5/owly/issues/14). On 44, none of 132 injected unicast frames reached the air; on 6, 115 of 121 did."
+
+[devices."14c3:0616"]
+status = "untested"
+mode = "exclusive"
+mt76_pm_off = true
+channels = [149, 44, 6]
+tx_pae_fixrate = true
+ap_peer_sta = true
+notes = "MediaTek MT7922 (RZ616, 14c3:0616), on the MT7921's driver, which sends injected unicast at 1 Mbit/s CCK on 6 and not at all on 5 GHz, whatever rate radiotap asks for. Through the hidden AP, injected frames are tagged ETH_P_PAE, which mac80211 sends at the AP's lowest basic rate (24 Mbit/s on 5 GHz), and each peer is an associated but unauthorized station on the AP, so the driver doesn't send to it from its throttled reserved WCID. Both ways with an iPhone on 149 (Ubuntu 26.04.1, kernel 7.0.0): a 2.7 MB photo received, the test PNG sent in 7.6 s including the tap on Accept, and Wi-Fi back with no gap after. Not tried on 44, where the iPhone, set to the US, sent nothing in 90 s."
 
 [drivers.mt76x2u]
 status = "tested"

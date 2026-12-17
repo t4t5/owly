@@ -136,7 +136,8 @@ pub type StartAwdl = Arc<
 pub struct Injection {
     ops: Arc<dyn Ops>,
     settings: Settings,
-    start_awdl: StartAwdl,
+    /// None: [`Native`], with the driver's injection options.
+    start_awdl: Option<StartAwdl>,
     journal: Option<Arc<Mutex<Journal>>>,
     live: Option<Live>,
     /// Whether the settings come from `/etc/owly/radio.toml`, which is then
@@ -152,10 +153,14 @@ struct Live {
 
 impl Injection {
     pub fn new(ops: Arc<dyn Ops>, settings: Settings) -> Self {
-        let start: StartAwdl = Arc::new(|monitor, tap, cfg, peers| {
-            Ok(Box::new(Native::start(monitor, tap, cfg, peers)?))
-        });
-        Injection::with_awdl(ops, settings, start)
+        Injection {
+            ops,
+            settings,
+            start_awdl: None,
+            journal: None,
+            live: None,
+            reads_config: false,
+        }
     }
 
     /// The backend as `/etc/owly/radio.toml` sets it up, with its run
@@ -169,12 +174,8 @@ impl Injection {
     /// With AWDL started by `start_awdl`, for testing the setup around it.
     pub fn with_awdl(ops: Arc<dyn Ops>, settings: Settings, start_awdl: StartAwdl) -> Self {
         Injection {
-            ops,
-            settings,
-            start_awdl,
-            journal: None,
-            live: None,
-            reads_config: false,
+            start_awdl: Some(start_awdl),
+            ..Injection::new(ops, settings)
         }
     }
 
@@ -240,12 +241,16 @@ impl Injection {
         let (stop, stopped) = watch::channel(false);
         let announce = prepared.announce;
         let cfg = prepared.awdl;
+        let native_opts = prepared.native;
         let mac = cfg.addr;
         let start = self.start_awdl.clone();
-        let started =
-            tokio::task::spawn_blocking(move || start(MONITOR, AWDL_IFACE, cfg, peers_tx))
-                .await
-                .map_err(|e| Error::no_radio(e.to_string()))?;
+        let started = tokio::task::spawn_blocking(move || match start {
+            Some(start) => start(MONITOR, AWDL_IFACE, cfg, peers_tx),
+            None => Native::start_with(MONITOR, AWDL_IFACE, cfg, native_opts, peers_tx)
+                .map(|n| Box::new(n) as Box<dyn Awdl>),
+        })
+        .await
+        .map_err(|e| Error::no_radio(e.to_string()))?;
         let node = match started {
             Ok(n) => n,
             Err(e) => {
