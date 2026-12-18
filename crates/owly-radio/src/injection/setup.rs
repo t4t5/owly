@@ -130,11 +130,30 @@ impl Setup<'_> {
             station = %name, driver = %self.station.driver, channel,
             "shared mode on {name} ({freq} MHz)"
         );
+        let fixed = self.station.quirk.shared_fixed;
         let radio = RadioConstraints {
             channel: Channel(channel),
-            presence: Presence::Share,
+            presence: if fixed {
+                Presence::Fixed
+            } else {
+                Presence::Share
+            },
         };
-        Ok(self.finish(Mode::Shared, radio, sta_mac, Announce::SHARED, None))
+        // And announce as a fixed radio does: on channel 6 a phone is there
+        // for a slot or two in sixteen, and misses SHARED's few copies.
+        let announce = if fixed {
+            Announce::FIXED
+        } else {
+            Announce::SHARED
+        };
+        let mut prepared = self.finish(Mode::Shared, radio, sta_mac, announce, None);
+        // Presence::Fixed defaults to unicast without ACKs, for a radio a peer
+        // visits for a slot or two. Shared mode keeps them unless the driver
+        // says otherwise: tx_noack.
+        if fixed {
+            prepared.awdl.no_ack = self.station.quirk.tx_noack.unwrap_or(false);
+        }
+        Ok(prepared)
     }
 
     /// The frequency of the station's AP once it's associated and its

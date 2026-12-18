@@ -21,6 +21,8 @@ A Linux Wi-Fi card can't hop channels the way an Apple device does, so `owly-rad
 - **Shared:** the radio stays on the access point's channel and advertises only the slots where a peer's sequence names that channel (AWDL-12). Multicast goes in AWDL's multicast slots, where the peer is on that channel.
 - **Fixed:** the radio stays on one channel and advertises it in every slot. A peer visits it for a slot or two in sixteen, so multicast goes in any slot, with the 3 TU guard (AWDL-16).
 
+A driver with `shared_fixed` in `crates/owly-radio/drivers.toml` runs shared mode with the fixed placement: the station keeps the radio on the access point's channel in every slot anyway, so it advertises that channel in all of them and announces as a fixed radio does (OWLY-1). Unicast keeps its ACKs there unless the driver sets `tx_noack`. With `exclusive_fallback`, a driver runs shared mode only while the station is on one of its channels, and exclusive mode on them otherwise.
+
 Accepting Block Ack (AWDL-15) only helps where the hardware answers A-MPDUs itself: `rx_ampdu` in `crates/owly-radio/drivers.toml` says which cards do.
 
 ## Workarounds

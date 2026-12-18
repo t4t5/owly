@@ -32,6 +32,17 @@ pub struct Quirk {
     /// AP's.
     #[serde(default = "default_channels")]
     pub channels: Vec<u8>,
+    /// Shared mode: advertise the AP's channel in every slot and rank masters
+    /// as a fixed radio does, since the station keeps the radio on it
+    /// anyway. For an AP on channel 6, where a phone that sees only its own
+    /// slots there never lists this computer.
+    #[serde(default)]
+    pub shared_fixed: bool,
+    /// Shared mode only where Wi-Fi is on one of `channels`; elsewhere, or
+    /// with Wi-Fi off, exclusive mode instead, for a card that hears phones
+    /// on some social channels only.
+    #[serde(default)]
+    pub exclusive_fallback: bool,
     /// Accept the phone's Block Ack session (AWDL-15). Needs
     /// the hardware to answer A-MPDUs with a Block Ack itself.
     #[serde(default)]
