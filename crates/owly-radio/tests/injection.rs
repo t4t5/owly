@@ -1536,3 +1536,34 @@ fn a_dead_holders_process_is_stopped_by_its_step() {
     assert!(!process.alive());
     assert_eq!(fx.journal(), None);
 }
+
+/// The RTL8822CE: shared mode where Wi-Fi is on channel 6, exclusive elsewhere.
+fn rtl8822ce(o: &mut FakeOps) {
+    o.driver = "rtw88_8822ce".into();
+    o.device = Some("10ec:c822".into());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exclusive_fallback_shares_channel_6_and_takes_wi_fi_down_elsewhere() {
+    for (freq, shared) in [(Some(2437), true), (Some(5180), false), (None, false)] {
+        let fx = Fx::with(rtl8822ce);
+        fx.ops.ifaces.lock().unwrap().get_mut(STATION).unwrap().freq = freq;
+        let mut settings = fx.settings();
+        settings.allow_untested = true;
+        let mut backend = fx.backend_with(settings);
+        let link = backend.up().await.unwrap();
+        let calls = fx.ops.calls();
+        // Either way the phone sees channel 6 in every slot, and announcements
+        // as a fixed radio sends them (shared_fixed in shared mode).
+        assert_eq!(fx.awdl().radio.presence, Presence::Fixed, "{freq:?}");
+        assert_eq!(link.announce, Some(Announce::FIXED), "{freq:?}");
+        // Exclusive mode joins an ad-hoc cell; shared mode leaves the station be.
+        assert_eq!(
+            calls.iter().any(|c| c.starts_with("join ")),
+            !shared,
+            "{freq:?}: {calls:?}"
+        );
+        backend.down().await.unwrap();
+        assert_eq!(fx.journal(), None, "{freq:?}");
+    }
+}

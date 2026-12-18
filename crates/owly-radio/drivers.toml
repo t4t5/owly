@@ -30,6 +30,15 @@
 #                try, in order, of those the card may transmit on (default
 #                [44, 149, 6]: an iPhone gives channel 6 a slot or two in
 #                sixteen, and 44 or 149 several). Shared mode uses the AP's
+#   shared_fixed shared mode: advertise the AP's channel in every slot and
+#                rank masters by metric, as a fixed radio does, and announce
+#                as one (Announce::FIXED), since the station keeps the radio
+#                on that channel anyway. An iPhone given only its own slots
+#                on channel 6 took this computer's sends but never listed it
+#                (default false)
+#   exclusive_fallback
+#                shared mode only where Wi-Fi is on one of `channels`, else
+#                exclusive mode on them (default false)
 #   rx_ampdu     accept the phone's Block Ack session (AWDL-15), where the
 #                hardware answers its A-MPDUs itself (default false)
 #   tx_noack     send unicast once, without waiting for the hardware's ACK
@@ -158,6 +167,19 @@ issues = [
     "In shared mode the phone never lists this computer, so nothing can be sent to it, though sending to the phone works and Wi-Fi stays up.",
 ]
 notes = "Realtek RTL8812BU (USB, TP-Link Archer T3U Plus, 2357:0138, kernel 7.3.0), as a second card beside a connected built-in one. Exclusive mode on channel 44, where the ad-hoc cell starts on 5 GHz: both directions, and Wi-Fi back after teardown. Shared mode on channel 44, with the generic entry's reconnect: AWDL syncs, the phone answers pings over awdl0 and takes a send, but never opens a connection to this computer, after a phone restart too. The kernel logs \"failed to get tx report from firmware\" when the radio is given back."
+
+[drivers.rtw88_8822ce]
+status = "untested"
+mode = "shared"
+shared_fixed = true
+exclusive_fallback = true
+reconnect_after_monitor = true
+channels = [6]
+issues = [
+    "The RTL8822CE hears nothing from a phone on 5 GHz, so AirDrop runs on channel 6, where it's slow: Wi-Fi stays up where it's on channel 6, and is down while AirDrop runs elsewhere.",
+    "In shared mode Wi-Fi drops some packets while a file comes in.",
+]
+notes = "Realtek RTL8822CE (HP laptop, 10ec:c822, kernel 7.2.15, Omarchy, regulatory domain TN, so no 149), iPhone on iOS 27. Shared mode with the AP's 2.4 GHz radio on 6 and shared_fixed: both directions, a 2.1 MB photo to the phone in 8 s and a 5.6 MB one from it in 11 s (about 0.5 MB/s), 1 to 15% of pings to the internet lost meanwhile. Without shared_fixed the phone took this computer's sends but never listed it, also with MDNS-2 records in the action frames (#130). Exclusive mode, with the AP on 36 before the session: on 44, at 20 or 40 MHz, on AWDL's BSSID or one of its own, with or without reloading rtw88 first, nothing heard from the phone in a minute (rx_action 0); on 6 the phone was heard, answered /Discover and took a send."
 
 [drivers.rtw88_8821au]
 status = "broken"

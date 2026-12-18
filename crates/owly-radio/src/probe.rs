@@ -182,6 +182,24 @@ pub fn find_station(ops: &dyn Ops, settings: &Settings) -> Result<Station, Missi
     let mut quirk = quirk.clone();
     // Concurrent mode keeps Wi-Fi connected; with none to keep, exclusive
     // mode runs instead, as it did on these cards before.
+    // Shared mode where Wi-Fi is on a channel the card can run AirDrop on;
+    // elsewhere exclusive mode, which takes Wi-Fi down.
+    if quirk.mode == Mode::Shared && quirk.exclusive_fallback {
+        let channel = ops.link_freq(&name).and_then(social_channel);
+        if !channel.is_some_and(|c| quirk.channels.contains(&c)) {
+            let wanted = quirk
+                .channels
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(" or ");
+            quirk.mode = Mode::Exclusive;
+            quirk.issues.insert(
+                0,
+                format!("Wi-Fi isn't on channel {wanted}, so AirDrop takes it down while it runs. On a network on channel {wanted}, Wi-Fi stays up."),
+            );
+        }
+    }
     if quirk.mode == Mode::Concurrent && ops.link_freq(&name).is_none() {
         quirk.mode = Mode::Exclusive;
         quirk.issues = vec![
