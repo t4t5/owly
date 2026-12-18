@@ -33,12 +33,13 @@
 #   shared_fixed shared mode: advertise the AP's channel in every slot and
 #                rank masters by metric, as a fixed radio does, and announce
 #                as one (Announce::FIXED), since the station keeps the radio
-#                on that channel anyway. An iPhone given only its own slots
+#                on that channel anyway. Unicast keeps its ACKs unless
+#                tx_noack says otherwise. An iPhone given only its own slots
 #                on channel 6 took this computer's sends but never listed it
 #                (default false)
 #   exclusive_fallback
-#                shared mode only where Wi-Fi is on one of `channels`, else
-#                exclusive mode on them (default false)
+#                shared mode only where Wi-Fi is on one of `channels` (or
+#                radio.toml's), else exclusive mode on them (default false)
 #   rx_ampdu     accept the phone's Block Ack session (AWDL-15), where the
 #                hardware answers its A-MPDUs itself (default false)
 #   tx_noack     send unicast once, without waiting for the hardware's ACK

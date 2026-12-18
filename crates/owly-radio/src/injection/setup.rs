@@ -146,7 +146,14 @@ impl Setup<'_> {
         } else {
             Announce::SHARED
         };
-        Ok(self.finish(Mode::Shared, radio, sta_mac, announce, None))
+        let mut prepared = self.finish(Mode::Shared, radio, sta_mac, announce, None);
+        // Presence::Fixed defaults to unicast without ACKs, for a radio a peer
+        // visits for a slot or two. Shared mode keeps them unless the driver
+        // says otherwise: tx_noack.
+        if fixed {
+            prepared.awdl.no_ack = self.station.quirk.tx_noack.unwrap_or(false);
+        }
+        Ok(prepared)
     }
 
     /// The frequency of the station's AP once it's associated and its

@@ -1545,7 +1545,14 @@ fn rtl8822ce(o: &mut FakeOps) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exclusive_fallback_shares_channel_6_and_takes_wi_fi_down_elsewhere() {
-    for (freq, shared) in [(Some(2437), true), (Some(5180), false), (None, false)] {
+    // 2437 is channel 6; 5220 is channel 44, social but not the card's; 5180
+    // isn't social; None is Wi-Fi off.
+    for (freq, shared) in [
+        (Some(2437), true),
+        (Some(5220), false),
+        (Some(5180), false),
+        (None, false),
+    ] {
         let fx = Fx::with(rtl8822ce);
         fx.ops.ifaces.lock().unwrap().get_mut(STATION).unwrap().freq = freq;
         let mut settings = fx.settings();
@@ -1557,6 +1564,9 @@ async fn exclusive_fallback_shares_channel_6_and_takes_wi_fi_down_elsewhere() {
         // as a fixed radio sends them (shared_fixed in shared mode).
         assert_eq!(fx.awdl().radio.presence, Presence::Fixed, "{freq:?}");
         assert_eq!(link.announce, Some(Announce::FIXED), "{freq:?}");
+        // Unicast keeps its ACKs beside the station; exclusive mode's fixed
+        // radio sends without them.
+        assert_eq!(fx.awdl().no_ack, !shared, "{freq:?}");
         // Exclusive mode joins an ad-hoc cell; shared mode leaves the station be.
         assert_eq!(
             calls.iter().any(|c| c.starts_with("join ")),

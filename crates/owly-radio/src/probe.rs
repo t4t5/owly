@@ -180,26 +180,26 @@ pub fn find_station(ops: &dyn Ops, settings: &Settings) -> Result<Station, Missi
     let wiphy = ops.wiphy(&phy);
     let blocked = ops.rfkill_blocked(&phy);
     let mut quirk = quirk.clone();
-    // Concurrent mode keeps Wi-Fi connected; with none to keep, exclusive
-    // mode runs instead, as it did on these cards before.
-    // Shared mode where Wi-Fi is on a channel the card can run AirDrop on;
-    // elsewhere exclusive mode, which takes Wi-Fi down.
+    // Shared mode where Wi-Fi is on a channel the card can run AirDrop on
+    // (radio.toml's `channels`, else the driver's); elsewhere exclusive mode
+    // on them, which takes Wi-Fi down.
     if quirk.mode == Mode::Shared && quirk.exclusive_fallback {
+        let channels = settings.channels.clone().unwrap_or(quirk.channels.clone());
         let channel = ops.link_freq(&name).and_then(social_channel);
-        if !channel.is_some_and(|c| quirk.channels.contains(&c)) {
-            let wanted = quirk
-                .channels
+        if !channel.is_some_and(|c| channels.contains(&c)) {
+            let wanted = channels
                 .iter()
                 .map(|c| c.to_string())
                 .collect::<Vec<_>>()
                 .join(" or ");
             quirk.mode = Mode::Exclusive;
-            quirk.issues.insert(
-                0,
-                format!("Wi-Fi isn't on channel {wanted}, so AirDrop takes it down while it runs. On a network on channel {wanted}, Wi-Fi stays up."),
-            );
+            quirk.issues = vec![format!(
+                "Wi-Fi isn't on channel {wanted}, so AirDrop runs in exclusive mode and takes Wi-Fi down while it runs. Connected on channel {wanted}, it runs beside Wi-Fi and keeps it up."
+            )];
         }
     }
+    // Concurrent mode keeps Wi-Fi connected; with none to keep, exclusive
+    // mode runs instead, as it did on these cards before.
     if quirk.mode == Mode::Concurrent && ops.link_freq(&name).is_none() {
         quirk.mode = Mode::Exclusive;
         quirk.issues = vec![
