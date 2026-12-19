@@ -18,7 +18,7 @@ use crate::frame::{self, Frame, Received};
 use crate::ip::Ipv6Packet;
 use crate::peer::{Peer, PeerInfo};
 use crate::rate::TxRate;
-use crate::service::{self, Data, Record};
+use crate::service::{self, Change, Data, Record};
 use crate::sync::{Clock, MULTICAST_GUARD_US, SLOT_US, UNICAST_GUARD_US};
 use crate::tlv::{self, Advert, HtCapabilities, Own};
 use crate::{MacAddr, TU, Time};
@@ -112,6 +112,10 @@ pub struct Config {
     pub accept_addba: bool,
     /// Send unicast packets to one peer as A-MSDUs, up to the peer's limit.
     pub amsdu: bool,
+    /// Carry the host's AirPlay and RAOP announcements in action frames
+    /// (MDNS-2, open question 11). Off by default. The host must run a
+    /// receiver and refresh its records within 120 seconds.
+    pub advertise_airplay: bool,
     /// The largest frame the radio takes, MAC header included.
     pub max_frame: usize,
     /// Peers heard more weakly than this, in dBm, aren't taken on; known
@@ -135,6 +139,7 @@ impl Config {
             no_ack,
             accept_addba: false,
             amsdu: false,
+            advertise_airplay: false,
             max_frame: 2304,
             rssi_threshold: Some(-65),
             neighbour_echo: true,
@@ -562,20 +567,45 @@ impl Node {
     }
 
     fn room_for(&self, record: &Record) -> bool {
-        let txt = self
-            .services
-            .iter()
-            .filter(|r| matches!(r.data, Data::Txt(_)));
-        self.services.len() < MAX_SERVICES
-            && (!matches!(record.data, Data::Txt(_)) || txt.count() < MAX_TXT_RECORDS)
+        if !self.cfg.advertise_airplay {
+            return self.services.len() < 6;
+        }
+        let txt = matches!(record.data, Data::Txt(_));
+        let is_txt = |r: &&Record| matches!(r.data, Data::Txt(_));
+        if self.services.len() >= MAX_SERVICES
+            || (txt && self.services.iter().filter(is_txt).count() >= MAX_TXT_RECORDS)
+        {
+            return false;
+        }
+        // Reserve one PTR, SRV and TXT for AirDrop regardless of arrival order.
+        let other = self.services.iter().filter(|r| !r.is_airdrop());
+        record.is_airdrop()
+            || (other.clone().count() < MAX_SERVICES - 3
+                && (!txt || other.filter(is_txt).count() < MAX_TXT_RECORDS - 1))
     }
 
     /// Takes in the records an mDNS response of the host's announces or
     /// withdraws (MDNS-2).
     fn learn_services(&mut self, now: Time, packet: &Ipv6Packet) {
+        let changes = service::announcements(&packet.data, self.cfg.advertise_airplay);
+        if changes.is_empty() {
+            return;
+        }
         self.expire_services(now);
         let mut changed = false;
-        for (record, ttl) in service::announcements(&packet.data) {
+        for change in changes {
+            let (record, ttl) = match change {
+                Change::Record(record, ttl) => (record, ttl),
+                Change::ForgetTxt(name) => {
+                    if let Some(i) = self.services.iter().position(|r| {
+                        matches!(r.data, Data::Txt(_)) && service::same_name(&r.name, &name)
+                    }) {
+                        self.remove_service(i);
+                        changed = true;
+                    }
+                    continue;
+                }
+            };
             let known = self.services.iter().position(|r| r.replaces(&record));
             let expiry = now.plus(u64::from(ttl) * 1_000_000);
             match (known, ttl != 0) {
@@ -605,16 +635,16 @@ impl Node {
         }
     }
 
-    /// The host name for the ARPA TLV. While the host's records are
-    /// carried, the host their SRV names: that is the name a peer has for
-    /// the host, and this node the one it can reach it through.
+    /// ARPA names just one host. Prefer AirDrop regardless of arrival order.
     fn host_name(&self) -> &str {
         self.services
             .iter()
-            .find_map(|r| match &r.data {
-                Data::Srv { host, .. } => core::str::from_utf8(host).ok(),
+            .filter_map(|r| match &r.data {
+                Data::Srv { host, .. } => Some((!r.is_airdrop(), core::str::from_utf8(host).ok()?)),
                 _ => None,
             })
+            .min_by_key(|&(other, _)| other)
+            .map(|(_, host)| host)
             .unwrap_or(&self.cfg.name)
     }
 
@@ -623,9 +653,8 @@ impl Node {
             out.push(Action::Deliver(packet));
             return;
         }
-        if packet.dst.is_multicast() {
-            self.learn_services(now, &packet);
-        }
+        // mDNS replies to QU questions can be unicast.
+        self.learn_services(now, &packet);
         let queue = if packet.dst.is_multicast() {
             if self.multicast.len() == MULTICAST_QUEUE {
                 self.multicast.pop_front();

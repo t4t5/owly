@@ -455,7 +455,7 @@ pub fn put_ht_capabilities(out: &mut Vec<u8>, ht: &HtCapabilities) {
 }
 
 /// Data Path State with legacy's flags (`0x8f24`) and the AirPlay sink
-/// bit while the host advertises an AirPlay endpoint (§3.2).
+/// bit while the host advertises an AirPlay endpoint (open question 11).
 pub fn put_data_path_state(out: &mut Vec<u8>, own: &Own) {
     tlv(out, kind::DATA_PATH_STATE, |v| {
         const AIRPLAY_SINK: u16 = 0x0040;

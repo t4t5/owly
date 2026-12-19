@@ -535,17 +535,30 @@ fn announcement(instance: &str, ttl: u32) -> Ipv6Packet {
 }
 
 fn service_announcement(service: &[u8], instance: &str, ttl: u32, srv_ttl: u32) -> Ipv6Packet {
+    announce_with(service, instance, ttl, srv_ttl, b"host", b"\x09flags=137")
+}
+
+fn announce_with(
+    service: &[u8],
+    instance: &str,
+    ttl: u32,
+    srv_ttl: u32,
+    host: &[u8],
+    txt: &[u8],
+) -> Ipv6Packet {
     let mut name = vec![instance.len() as u8];
     name.extend_from_slice(instance.as_bytes());
     name.extend_from_slice(service);
     let mut srv = vec![0, 0, 0, 0, 0x22, 0x43];
-    srv.extend_from_slice(b"\x04host\x05local\x00");
+    srv.push(host.len() as u8);
+    srv.extend_from_slice(host);
+    srv.extend_from_slice(b"\x05local\x00");
     // A response with three answers.
     let mut dns = vec![0, 0, 0x84, 0, 0, 0, 0, 3, 0, 0, 0, 0];
     for (owner, kind, rdata, ttl) in [
         (service, 12, &name[..], ttl),
         (&name[..], 33, &srv[..], srv_ttl),
-        (&name[..], 16, &b"\x09flags=137"[..], ttl),
+        (&name[..], 16, txt, ttl),
     ] {
         dns.extend_from_slice(owner);
         dns.extend_from_slice(&[0, kind, 0, 1]);
@@ -693,8 +706,15 @@ fn airplay_and_raop_keep_their_own_record_lifetimes() {
         types
     };
 
-    let hello = service_announcement(airplay, "Room", 4500, 120);
-    let audio = service_announcement(raop, "001122334455@Room", 4500, 120);
+    let hello = service_announcement(airplay, "Room", 4500, 60);
+    let audio = service_announcement(raop, "001122334455@Room", 4500, 60);
+    send(&mut n, at(0), hello.clone());
+    send(&mut n, at(0), audio.clone());
+    check(&mut n, at(1), 0, false, 0);
+
+    let mut cfg = n.config().clone();
+    cfg.advertise_airplay = true;
+    let mut n = Node::new(cfg, START);
     send(&mut n, at(0), audio.clone());
     check(&mut n, at(1), 3, false, 1);
     send(&mut n, at(2), hello.clone());
@@ -711,21 +731,75 @@ fn airplay_and_raop_keep_their_own_record_lifetimes() {
     send(&mut n, at(18), announcement("ba9876543210", 120));
     assert_eq!(check(&mut n, at(19), 9, true, 5), all);
     check(&mut n, at(34), 6, true, 6);
-    // A stale goodbye and a refresh leave the SUI unchanged.
-    send(&mut n, at(95), service_announcement(airplay, "Old", 0, 0));
-    send(&mut n, at(96), hello.clone());
-    check(&mut n, at(97), 6, true, 6);
-    check(&mut n, at(123), 5, true, 7);
+    // A unicast reply refreshes only AirPlay, without moving the SUI.
+    let mut reply = hello.clone();
+    reply.dst = PHONE;
+    send(&mut n, at(50), reply);
+    check(&mut n, at(51), 6, true, 6);
+    check(&mut n, at(64), 5, true, 7);
     // Both SRVs gone, even though both PTRs and TXTs are still live.
     assert_eq!(
-        check(&mut n, at(217), 4, false, 8),
+        check(&mut n, at(111), 4, false, 8),
         [(0xc001, 12), (0xc001, 16), (0xc004, 12), (0xc004, 16)]
     );
-    send(&mut n, at(218), hello);
-    send(&mut n, at(218), audio);
-    assert_eq!(check(&mut n, at(219), 6, true, 10), all[..6]);
-    send(&mut n, at(220), service_announcement(airplay, "room", 0, 0));
-    assert_eq!(check(&mut n, at(221), 3, false, 11), all[3..6]);
+    send(&mut n, at(112), hello);
+    send(&mut n, at(112), audio);
+    assert_eq!(check(&mut n, at(113), 6, true, 10), all[..6]);
+    send(&mut n, at(114), service_announcement(airplay, "room", 0, 0));
+    assert_eq!(check(&mut n, at(115), 3, false, 11), all[3..6]);
+    // Without a goodbye even a 4500 s PTR and TXT are gone after 120 s.
+    check(&mut n, at(232), 0, false, 12);
+}
+
+// spec: MDNS-2, T-AWDL-4
+#[test]
+fn shared_browse_names_and_oversized_txt_updates() {
+    let mut cfg = node(149, Presence::Fixed).config().clone();
+    cfg.advertise_airplay = true;
+    let mut n = Node::new(cfg, START);
+    let service = b"\x08_airplay\x04_tcp\x05local\x00";
+    let mut now = START;
+    let mut send = |packet| {
+        n.handle(Input::Outbound { now, packet }).for_each(drop);
+        now = now.plus(1_000_000);
+        next_action_frames(&mut n, now)[0].clone()
+    };
+    let records = |mif: &[(u8, Vec<u8>)]| {
+        mif.iter()
+            .filter(|(k, _)| *k == tlv::kind::SERVICE_RESPONSE)
+            .count()
+    };
+    send(service_announcement(service, "One", 120, 120));
+    let both = send(service_announcement(service, "Two", 120, 120));
+    assert_eq!(records(&both), 6);
+    let one = send(service_announcement(service, "two", 0, 0));
+    assert_eq!(records(&one), 3);
+    assert!(one.iter().any(|(_, v)| v.ends_with(b"\x03One\xc0\x00")));
+
+    let oversized = announce_with(service, "One", 120, 120, b"host", &[255; 256]);
+    let updated = send(oversized);
+    assert_eq!(records(&updated), 2);
+    assert!(updated.iter().all(|(_, v)| !v.ends_with(b"flags=137")));
+    assert!(
+        updated
+            .iter()
+            .any(|(k, v)| *k == tlv::kind::SERVICE_PARAMS && v[3] == 4)
+    );
+
+    // AirDrop's SRV determines the ARPA name even when it arrives last.
+    let mixed = send(announce_with(
+        b"\x08_airdrop\x04_tcp\x05local\x00",
+        "0123456789ab",
+        120,
+        120,
+        b"drop",
+        &[0],
+    ));
+    assert!(
+        mixed
+            .iter()
+            .any(|(k, v)| *k == tlv::kind::ARPA && v == b"\x03\x04drop\xc0\x0c")
+    );
 }
 
 // spec: AWDL-15

@@ -170,7 +170,7 @@ One DNS-SD record (MDNS-2).
 | 5 + *n* | 2 | reserved | `0` |
 | 7 + *n* | *m* | data | the record's data |
 
-A name is its leading labels, each with its length before it, then a 2-byte code (BE) for the rest: `0xc001` for `_airplay._tcp.local`, `0xc004` for `_raop._tcp.local`, `0xc007` for `_airdrop._tcp.local`, `0xc00a` for `_tcp.local`, `0xc00c` for `local`. Other codes aren't defined in this version. The data is what the record has in DNS, with a name in it written the same way: an SRV's is priority, weight and port (BE), then its target. In a PTR's, the code `0xc000` stands for the record's own name, so the data is the instance's label, then `0xc000`.
+A name is its leading labels, each with its length before it, then a 2-byte code (BE) for the rest: `0xc007` for `_airdrop._tcp.local`, `0xc00a` for `_tcp.local`, `0xc00c` for `local`. Other codes aren't defined in this version. The data is what the record has in DNS, with a name in it written the same way: an SRV's is priority, weight and port (BE), then its target. In a PTR's, the code `0xc000` stands for the record's own name, so the data is the instance's label, then `0xc000`.
 
 **Synchronization Parameters (4)**
 
@@ -245,7 +245,7 @@ Flags (offset 0, 2 bytes), then the fields the flags announce, in this order:
 | `0x0002` | 6 | infrastructure address |
 | `0x0004` | 6 | AWDL address |
 
-Bit `0x0040` indicates an AirPlay sink and adds no field. Other flag bits are reserved. The TLV can end with 2 bytes of extended flags, reserved.
+Other flag bits are reserved. The TLV can end with 2 bytes of extended flags, reserved.
 
 **ARPA (16)**
 
