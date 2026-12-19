@@ -6,6 +6,7 @@
 //! reconnect_after = true   # overrides the driver's reconnect_after_monitor
 //! country = "DE"           # exclusive modes: the regulatory domain to ask for, else the AP's
 //! channels = [6]           # exclusive modes: overrides the driver's channel order
+//! rssi_threshold = -65     # minimum signal in dBm for a new AWDL peer
 //! aggregation = true       # overrides the driver's rx_ampdu: accept the phone's Block Ack session
 //! tx_rate = "mcs7"         # overrides the driver's tx_rate: the data frame rate
 //! hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
@@ -39,6 +40,7 @@ pub struct Config {
     pub reconnect_after: Option<bool>,
     pub country: Option<String>,
     pub channels: Option<Vec<u8>>,
+    pub rssi_threshold: Option<i8>,
     pub aggregation: Option<bool>,
     pub tx_rate: Option<String>,
     pub hostapd: Option<PathBuf>,
@@ -84,12 +86,20 @@ impl Config {
                 "{CONFIG}: channel {c} isn't one of AirDrop's (6, 44, 149)"
             ));
         }
+        if let Some(dbm) = self.rssi_threshold
+            && dbm >= 0
+        {
+            return Err(format!(
+                "{CONFIG}: rssi_threshold must be a negative signal strength in dBm, got {dbm}"
+            ));
+        }
         Ok(Settings {
             station: self.station,
             allow_untested: self.allow_untested,
             reconnect_after: self.reconnect_after,
             country: self.country,
             channels: self.channels,
+            rssi_threshold: self.rssi_threshold,
             aggregation: self.aggregation,
             tx_rate,
             tx_amsdu: self.tx_amsdu,
@@ -147,12 +157,20 @@ mod tests {
             ..Config::default()
         };
         assert!(bad.settings(run.clone()).is_err());
+        for value in [0, 85] {
+            let bad = toml::from_str::<Config>(&format!("rssi_threshold = {value}")).unwrap();
+            assert!(bad.settings(run.clone()).is_err());
+        }
+        let weak = toml::from_str::<Config>("rssi_threshold = -85").unwrap();
+        let s = weak.settings(run.clone()).unwrap();
+        assert_eq!(s.rssi_threshold, Some(-85));
         let good = Config {
             country: Some("DE".into()),
             channels: Some(vec![149, 6]),
             ..Config::default()
         };
         let s = good.settings(run.clone()).unwrap();
+        assert_eq!(s.rssi_threshold, None);
         assert_eq!(s.hostapd, crate::injection::hostapd());
         let bad = Config {
             tx_rate: Some("mcs20".into()),

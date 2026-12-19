@@ -452,6 +452,7 @@ impl Fx {
             reconnect_after: None,
             country: None,
             channels: None,
+            rssi_threshold: None,
             aggregation: None,
             tx_rate: None,
             tx_amsdu: false,
@@ -1031,6 +1032,7 @@ async fn active_monitor_mode() {
     assert_eq!(awdl.radio.channel.0, 149);
     assert_eq!(awdl.radio.presence, Presence::Fixed);
     assert!(awdl.accept_addba && awdl.no_ack);
+    assert_eq!(awdl.rssi_threshold, Some(-65));
     // The driver's rate, where radio.toml gives none.
     assert_eq!(awdl.rate, TxRate::parse("mcs4").unwrap());
     let calls = fx.ops.calls();
@@ -1062,11 +1064,13 @@ async fn active_monitor_mode() {
     let mut settings = fx.settings();
     settings.aggregation = Some(false);
     settings.tx_rate = TxRate::parse("mcs7");
+    settings.rssi_threshold = Some(-85);
     let mut backend = fx.backend_with(settings);
     backend.up().await.unwrap();
     let awdl = fx.awdl();
     assert!(!awdl.accept_addba);
     assert_eq!(awdl.rate, TxRate::parse("mcs7").unwrap());
+    assert_eq!(awdl.rssi_threshold, Some(-85));
     backend.down().await.unwrap();
 }
 

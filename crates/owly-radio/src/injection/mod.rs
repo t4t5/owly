@@ -90,6 +90,8 @@ pub struct Settings {
     pub country: Option<String>,
     /// Exclusive modes: overrides the quirk's channel order.
     pub channels: Option<Vec<u8>>,
+    /// Minimum signal in dBm for a new peer. `None` keeps owly-awdl's default.
+    pub rssi_threshold: Option<i8>,
     /// Overrides the quirk's `rx_ampdu`.
     pub aggregation: Option<bool>,
     /// The data frame rate.

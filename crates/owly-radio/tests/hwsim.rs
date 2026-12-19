@@ -207,6 +207,7 @@ fn settings(station: &str, mode: &str, run: &Path) -> Settings {
         reconnect_after: Some(false),
         country: None,
         channels: None,
+        rssi_threshold: None,
         aggregation: None,
         tx_rate: None,
         tx_amsdu: false,
