@@ -214,12 +214,14 @@ pub fn put_response(out: &mut Vec<u8>, record: &Record) {
 /// Reads the DNS name at `at`, following compression pointers.
 fn read_name(mut msg: &[u8], mut at: usize) -> Option<Name> {
     let mut labels = Vec::new();
+    let mut expanded = 1; // Include the root in the 255-byte limit.
     // A name has at most 127 labels; more hops than that is a loop.
     for _ in 0..128 {
         let len = *msg.get(at)? as usize;
         match len {
             0 => return Some(labels),
-            1..=63 => {
+            1..=63 if expanded + 1 + len <= 255 => {
+                expanded += 1 + len;
                 labels.push(msg.get(at + 1..at + 1 + len)?.to_vec());
                 at += 1 + len;
             }
@@ -332,11 +334,6 @@ pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Vec<Change> {
                 _ => continue,
             },
             (SRV, true) if rdata.len() > 6 => match rdata_name(msg, start + 6, at) {
-                // RFC 2782: a root target explicitly declares the service unavailable.
-                Some(target) if target.is_empty() && ttl != 0 => {
-                    out.push(Change::Forget { name, kind: SRV });
-                    continue;
-                }
                 Some(mut target) if target.len() == 2 && ends_with(&target, &[b"local"]) => {
                     Data::Srv {
                         priority: u16::from_be_bytes([rdata[0], rdata[1]]),
@@ -344,6 +341,12 @@ pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Vec<Change> {
                         port: u16::from_be_bytes([rdata[4], rdata[5]]),
                         host: target.swap_remove(0),
                     }
+                }
+                // A new target supersedes the old endpoint even if we can't
+                // encode it, including the root (unavailable, RFC 2782).
+                Some(_) if ttl != 0 => {
+                    out.push(Change::Forget { name, kind: SRV });
+                    continue;
                 }
                 _ => continue,
             },

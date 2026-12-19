@@ -528,6 +528,8 @@ fn a_malformed_frame_changes_nothing() {
     assert_eq!(n.stats().rx_malformed, 1);
 }
 
+const SRV_HOST: &str = "host.local";
+
 /// The host's mDNS announcement of a receiver, or its goodbye (a TTL of 0):
 /// the service's PTR to the instance, and the instance's SRV and TXT.
 fn announcement(instance: &str, ttl: u32) -> Ipv6Packet {
@@ -535,7 +537,7 @@ fn announcement(instance: &str, ttl: u32) -> Ipv6Packet {
 }
 
 fn service_announcement(service: &[u8], instance: &str, ttl: u32, srv_ttl: u32) -> Ipv6Packet {
-    announce_with(service, instance, ttl, srv_ttl, b"host", b"\x09flags=137")
+    announce_with(service, instance, ttl, srv_ttl, SRV_HOST, b"\x09flags=137")
 }
 
 fn announce_with(
@@ -543,18 +545,18 @@ fn announce_with(
     instance: &str,
     ttl: u32,
     srv_ttl: u32,
-    host: &[u8],
+    target: &str,
     txt: &[u8],
 ) -> Ipv6Packet {
     let mut name = vec![instance.len() as u8];
     name.extend_from_slice(instance.as_bytes());
     name.extend_from_slice(service);
     let mut srv = vec![0, 0, 0, 0, 0x22, 0x43];
-    srv.push(host.len() as u8);
-    if !host.is_empty() {
-        srv.extend_from_slice(host);
-        srv.extend_from_slice(b"\x05local\x00");
+    for label in target.split_terminator('.') {
+        srv.push(label.len() as u8);
+        srv.extend_from_slice(label.as_bytes());
     }
+    srv.push(0);
     // A response with three answers.
     let mut dns = vec![0, 0, 0x84, 0, 0, 0, 0, 3, 0, 0, 0, 0];
     for (owner, kind, rdata, ttl) in [
@@ -781,7 +783,7 @@ fn shared_browse_names_and_oversized_txt_updates() {
     assert_eq!(records(&one), 3);
     assert!(one.iter().any(|(_, v)| v.ends_with(b"\x03One\xc0\x00")));
 
-    let oversized = announce_with(service, "One", 120, 120, b"host", &[255; 256]);
+    let oversized = announce_with(service, "One", 120, 120, SRV_HOST, &[255; 256]);
     let updated = send(oversized);
     assert_eq!(records(&updated), 2);
     assert!(updated.iter().all(|(_, v)| !v.ends_with(b"flags=137")));
@@ -797,7 +799,7 @@ fn shared_browse_names_and_oversized_txt_updates() {
         "0123456789ab",
         120,
         120,
-        b"drop",
+        "drop.local",
         &[0],
     ));
     assert!(
@@ -808,19 +810,23 @@ fn shared_browse_names_and_oversized_txt_updates() {
 }
 
 #[test]
-fn a_root_srv_target_withdraws_only_the_endpoint() {
+fn an_unencodable_srv_target_withdraws_only_the_endpoint() {
     let mut cfg = node(149, Presence::Fixed).config().clone();
     cfg.advertise_airplay = true;
     let mut n = Node::new(cfg, START);
     let airplay = b"\x08_airplay\x04_tcp\x05local\x00";
     let mut now = START;
-    for (host, ttl, sink, sui) in [
-        (&b"host"[..], 120, true, 1),
-        (b"", 120, false, 2),
-        (b"host", 120, true, 3),
-        (b"", 0, true, 3), // A late goodbye cannot withdraw the new endpoint.
+    let too_long = vec!["x".repeat(63); 4].join(".");
+    for (target, ttl, sink, sui) in [
+        (SRV_HOST, 120, true, 1),
+        ("", 120, false, 2), // Root target.
+        (SRV_HOST, 120, true, 3),
+        ("", 0, true, 3), // A late goodbye cannot withdraw the new endpoint.
+        ("host.example", 0, true, 3),
+        (&too_long, 120, true, 3), // Malformed, not a replacement.
+        ("host.example", 120, false, 4),
     ] {
-        let packet = announce_with(airplay, "Room", 120, ttl, host, &[0]);
+        let packet = announce_with(airplay, "Room", 120, ttl, target, &[0]);
         n.handle(Input::Outbound { now, packet }).for_each(drop);
         let [mif, psf] = next_action_frames(&mut n, now);
         for frame in [&mif, &psf] {
@@ -850,8 +856,9 @@ fn service_records_fit_the_radio_even_after_a_larger_replacement() {
     let raop = b"\x05_raop\x04_tcp\x05local\x00";
     let airdrop = b"\x08_airdrop\x04_tcp\x05local\x00";
     let mut now = START;
+    let target = format!("{}.local", "h".repeat(63));
     let mut send = |n: &mut Node, service: &[u8], txt: &[u8]| {
-        let packet = announce_with(service, &"x".repeat(63), 120, 120, &[b'h'; 63], txt);
+        let packet = announce_with(service, &"x".repeat(63), 120, 120, &target, txt);
         n.handle(Input::Outbound { now, packet }).for_each(drop);
         now = now.plus(1_000_000);
         let [mif, psf] = next_action_frames(n, now);
