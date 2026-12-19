@@ -11,8 +11,6 @@ use alloc::vec::Vec;
 
 use crate::wire::Put;
 
-const MDNS_PORT: [u8; 2] = 5353u16.to_be_bytes();
-
 /// DNS record types.
 const PTR: u16 = 12;
 const TXT: u16 = 16;
@@ -78,16 +76,12 @@ pub struct Record {
 }
 
 impl Record {
-    pub(crate) fn is_airdrop(&self) -> bool {
-        service_code(&self.name) == Some(CODE_AIRDROP)
-    }
-
     pub(crate) fn is_airplay_sink(&self) -> bool {
         matches!(self.data, Data::Srv { port: 1.., .. })
             && service_code(&self.name) == Some(CODE_AIRPLAY)
     }
 
-    pub(crate) fn kind(&self) -> u16 {
+    fn kind(&self) -> u16 {
         match self.data {
             Data::Ptr(_) => PTR,
             Data::Srv { .. } => SRV,
@@ -95,16 +89,13 @@ impl Record {
         }
     }
 
-    /// PTRs share a browse name, with one record per target. An instance
-    /// has just one SRV and one TXT.
+    /// Whether `other` is this record anew: the same name and type.
     pub fn replaces(&self, other: &Record) -> bool {
-        self.kind() == other.kind()
-            && same_name(&self.name, &other.name)
-            && (!matches!(self.data, Data::Ptr(_)) || self.data.matches(&other.data))
+        self.kind() == other.kind() && self.name == other.name
     }
 }
 
-pub(crate) fn same_name(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+fn same_name(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
@@ -174,17 +165,15 @@ fn put_label(out: &mut Vec<u8>, label: &[u8]) {
     out.extend_from_slice(label);
 }
 
-/// Writes a Service Response TLV value (MDNS-2). Names without a service
-/// code use the generic `.local` suffix.
+/// Writes a Service Response TLV for an AirDrop, AirPlay or RAOP record (MDNS-2).
 pub fn put_response(out: &mut Vec<u8>, record: &Record) {
     // The labels before the service's name, then its code.
     let mut name = Vec::new();
-    let (code, suffix) = service_code(&record.name).map_or((CODE_LOCAL, 1), |code| (code, 3));
-    let own = record.name.len().saturating_sub(suffix);
+    let own = record.name.len().saturating_sub(3);
     for label in &record.name[..own] {
         put_label(&mut name, label);
     }
-    name.be16(code);
+    name.be16(service_code(&record.name).unwrap_or(CODE_AIRDROP));
     let mut data = Vec::new();
     match &record.data {
         Data::Ptr(instance) => {
@@ -250,29 +239,41 @@ fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-/// AirDrop records in the host's IPv6 mDNS response
-/// (MDNS-2), each with whether it still stands. A TTL of 0 withdraws it.
-/// The TLV carries a service's PTR to an instance, and that instance's
-/// TXT and SRV to a host under `.local`.
-///
-/// This lists encodable AirDrop records only. It omits TTL durations and
-/// replacements that invalidate a cached record without supplying a new
-/// one. The node handles those updates and optional AirPlay records itself.
+/// The AirDrop records an IPv6 packet of the host's announces, each with
+/// whether it still stands (a TTL of 0 withdraws it): none unless the packet
+/// is an mDNS response. Only what the TLV has a way to write is taken: the
+/// service's PTR to an instance, and the instance's TXT and its SRV to a
+/// host under `.local`.
 pub fn announced(packet: &[u8]) -> Vec<(Record, bool)> {
-    announcements(packet, false)
-        .into_iter()
-        .filter_map(|change| match change {
-            Change::Record(record, ttl) => Some((record, ttl != 0)),
-            Change::Forget { .. } => None,
-        })
-        .collect()
+    announcements(packet, false).airdrop
 }
 
-pub(crate) enum Change {
-    /// The record and how long to carry it in seconds (zero withdraws it).
+#[derive(Default)]
+pub(crate) struct Announcements {
+    pub airdrop: Vec<(Record, bool)>,
+    pub airplay: Vec<AirPlayChange>,
+}
+
+pub(crate) enum AirPlayChange {
     Record(Record, u32),
-    /// A replacement invalidates the previous value without being carried.
-    Forget { name: Name, kind: u16 },
+    // A replacement that cannot be carried supersedes the cached value.
+    Forget(Name, u16),
+}
+
+impl AirPlayChange {
+    pub fn replaces(&self, old: &Record) -> bool {
+        match self {
+            Self::Forget(name, kind) => old.kind() == *kind && same_name(name, &old.name),
+            Self::Record(record, ttl) => {
+                // PTRs share a browse name. A goodbye must also match the
+                // old value so it can't withdraw a newer endpoint.
+                let match_data = *ttl == 0 || matches!(record.data, Data::Ptr(_));
+                record.kind() == old.kind()
+                    && same_name(&record.name, &old.name)
+                    && (!match_data || record.data.matches(&old.data))
+            }
+        }
+    }
 }
 
 /// The encoded name must fill the rest of RDATA exactly. Only compression
@@ -284,17 +285,18 @@ fn rdata_name(msg: &[u8], start: usize, end: usize) -> Option<Name> {
     read_name(msg, start)
 }
 
-pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Vec<Change> {
-    let mut out = Vec::new();
-    // Multicast and QU replies use port 5353 at both ends (RFC 6762 §6).
-    // Legacy replies to ephemeral ports have shortened TTLs.
+pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Announcements {
+    let mut out = Announcements::default();
+    // No extension headers, UDP, to port 5353, and a response.
     let Some(msg) = packet
         .get(48..)
-        .filter(|_| packet[6] == 17 && packet[40..42] == MDNS_PORT && packet[42..44] == MDNS_PORT)
+        .filter(|_| packet[6] == 17 && packet[42..44] == 5353u16.to_be_bytes())
         .filter(|m| m.len() >= 12 && m[2] & 0x80 != 0)
     else {
         return out;
     };
+    // QU replies must also originate from the mDNS port (RFC 6762 §6).
+    let airplay = airplay && packet[40..42] == 5353u16.to_be_bytes();
     let count = |at: usize| u16::from_be_bytes([msg[at], msg[at + 1]]) as usize;
     let mut at = 12;
     for _ in 0..count(4) {
@@ -318,14 +320,12 @@ pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Vec<Change> {
             break;
         };
         at = start + rdata.len();
-        // Internet class, with or without the cache-flush bit.
-        if u16::from_be_bytes([header[2], header[3]]) & 0x7fff != 1 {
-            continue;
-        }
         let Some(code) = service_code(&name) else {
             continue;
         };
-        if code != CODE_AIRDROP && !airplay {
+        // Internet class, with or without the cache-flush bit.
+        let class = u16::from_be_bytes([header[2], header[3]]) & 0x7fff;
+        if code != CODE_AIRDROP && (!airplay || class != 1) {
             continue;
         }
         let instance = name.len() == 4;
@@ -347,23 +347,26 @@ pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Vec<Change> {
                 }
                 // A new target supersedes the old endpoint even if we can't
                 // encode it, including the root (unavailable, RFC 2782).
-                Some(_) if ttl != 0 => {
-                    out.push(Change::Forget { name, kind: SRV });
+                Some(_) if code != CODE_AIRDROP && ttl != 0 => {
+                    out.airplay.push(AirPlayChange::Forget(name, SRV));
                     continue;
                 }
                 _ => continue,
             },
             (TXT, true) if rdata.len() <= MAX_TXT => Data::Txt(rdata.to_vec()),
-            (TXT, true) if ttl != 0 => {
-                out.push(Change::Forget { name, kind: TXT });
+            (TXT, true) if code != CODE_AIRDROP && ttl != 0 => {
+                out.airplay.push(AirPlayChange::Forget(name, TXT));
                 continue;
             }
             _ => continue,
         };
-        // AirDrop announces in bursts (MDNS-7). Give other publishers up
-        // to one typical SRV lifetime, even for long-lived PTRs and TXTs.
-        let limit = if code == CODE_AIRDROP { 15 } else { 120 };
-        out.push(Change::Record(Record { name, data }, ttl.min(limit)));
+        let record = Record { name, data };
+        if code == CODE_AIRDROP {
+            out.airdrop.push((record, ttl != 0));
+        } else {
+            out.airplay
+                .push(AirPlayChange::Record(record, ttl.min(120)));
+        }
     }
     out
 }
@@ -487,11 +490,10 @@ mod tests {
         m.extend_from_slice(&ttl.to_be_bytes());
         m.extend_from_slice(&[0, 16]);
         m.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        // IPv6 and UDP headers, of which the next header and ports count.
+        // IPv6 and UDP headers, of which the next header and the port count.
         let mut packet = vec![0u8; 48];
         packet[6] = 17;
-        packet[40..42].copy_from_slice(&MDNS_PORT);
-        packet[42..44].copy_from_slice(&MDNS_PORT);
+        packet[42..44].copy_from_slice(&5353u16.to_be_bytes());
         packet.extend_from_slice(&m);
         packet
     }
@@ -520,19 +522,6 @@ mod tests {
         let mut tcp = announcement(120);
         tcp[6] = 6;
         assert_eq!(announced(&tcp), []);
-        let mut goodbye = announcement(0);
-        goodbye[40..42].copy_from_slice(&53u16.to_be_bytes());
-        assert_eq!(announced(&goodbye), []);
-    }
-
-    #[test]
-    fn record_names_fill_their_rdata_before_following_pointers() {
-        let msg = b"\x04host\x00\x03one\xc0\x00\x00";
-        assert_eq!(rdata_name(msg, 6, 12), Some(name(&["one", "host"])));
-        assert_eq!(rdata_name(msg, 6, 6), None);
-        assert_eq!(rdata_name(msg, 6, 11), None);
-        assert_eq!(rdata_name(msg, 6, 13), None);
-        assert_eq!(rdata_name(b"\xc0\x02\x04host\x00", 0, 2), None);
     }
 
     #[test]

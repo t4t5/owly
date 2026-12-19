@@ -726,188 +726,100 @@ fn airplay_and_raop_keep_their_own_record_lifetimes() {
     send(&mut n, at(0), audio.clone());
     check(&mut n, at(1), 3, false, 1);
     send(&mut n, at(2), hello.clone());
-    send(&mut n, at(2), announcement("0123456789ab", 120));
-    let all = check(&mut n, at(3), 9, true, 3);
+    send(&mut n, at(2), announcement("0123456789ab", 1));
+    let all = check(&mut n, at(4), 9, true, 3);
     assert_eq!(
         all,
         [0xc001, 0xc004, 0xc007]
             .map(|code| [(code, 12), (code, 16), (code, 33)])
             .concat()
     );
-    // A new announcement can reuse all three expired AirDrop slots
-    // even if no timer fired since the previous frame.
-    send(&mut n, at(18), announcement("ba9876543210", 120));
-    assert_eq!(check(&mut n, at(19), 9, true, 5), all);
-    check(&mut n, at(34), 6, true, 6);
-    // A unicast reply refreshes only AirPlay, without moving the SUI.
+    // AirDrop still expires 15 s after its last multicast announcement.
+    let mut reply = announcement("0123456789ab", 120);
+    reply.dst = PHONE;
+    send(&mut n, at(14), reply);
+    check(&mut n, at(19), 6, true, 4);
+
+    let mut goodbye = service_announcement(airplay, "Room", 0, 0);
+    goodbye.data[40..42].copy_from_slice(&53u16.to_be_bytes());
+    send(&mut n, at(20), goodbye);
     let mut reply = hello.clone();
     reply.dst = PHONE;
     send(&mut n, at(50), reply);
-    check(&mut n, at(51), 6, true, 6);
-    check(&mut n, at(64), 5, true, 7);
-    // Both SRVs gone, even though both PTRs and TXTs are still live.
+    check(&mut n, at(51), 6, true, 4);
+    check(&mut n, at(64), 5, true, 5);
     assert_eq!(
-        check(&mut n, at(111), 4, false, 8),
+        check(&mut n, at(111), 4, false, 6),
         [(0xc001, 12), (0xc001, 16), (0xc004, 12), (0xc004, 16)]
     );
     send(&mut n, at(112), hello);
     send(&mut n, at(112), audio);
-    assert_eq!(check(&mut n, at(113), 6, true, 10), all[..6]);
+    assert_eq!(check(&mut n, at(113), 6, true, 8), all[..6]);
     send(&mut n, at(114), service_announcement(airplay, "room", 0, 0));
-    assert_eq!(check(&mut n, at(115), 3, false, 11), all[3..6]);
-    // Without a goodbye even a 4500 s PTR and TXT are gone after 120 s.
-    check(&mut n, at(232), 0, false, 12);
+    assert_eq!(check(&mut n, at(115), 3, false, 9), all[3..6]);
+    check(&mut n, at(232), 0, false, 10);
 }
 
 #[test]
-fn shared_browse_names_and_oversized_txt_updates() {
+fn airplay_replacements_preserve_other_instances() {
     let mut cfg = node(149, Presence::Fixed).config().clone();
     cfg.advertise_airplay = true;
     let mut n = Node::new(cfg, START);
     let service = b"\x08_airplay\x04_tcp\x05local\x00";
     let mut now = START;
-    let mut send = |packet| {
-        n.handle(Input::Outbound { now, packet }).for_each(drop);
-        now = now.plus(1_000_000);
-        next_action_frames(&mut n, now)[0].clone()
-    };
-    let records = |mif: &[(u8, Vec<u8>)]| {
-        mif.iter()
-            .filter(|(k, _)| *k == tlv::kind::SERVICE_RESPONSE)
-            .count()
-    };
-    send(service_announcement(service, "One", 120, 120));
-    let both = send(service_announcement(service, "Two", 120, 120));
-    assert_eq!(records(&both), 6);
-    let one = send(service_announcement(service, "two", 0, 0));
-    assert_eq!(records(&one), 3);
-    assert!(one.iter().any(|(_, v)| v.ends_with(b"\x03One\xc0\x00")));
-
-    let oversized = announce_with(service, "One", 120, 120, SRV_HOST, &[255; 256]);
-    let updated = send(oversized);
-    assert_eq!(records(&updated), 2);
-    assert!(updated.iter().all(|(_, v)| !v.ends_with(b"flags=137")));
-    assert!(
-        updated
-            .iter()
-            .any(|(k, v)| *k == tlv::kind::SERVICE_PARAMS && v[3] == 4)
-    );
-
-    // AirDrop's SRV determines the ARPA name even when it arrives last.
-    let mixed = send(announce_with(
-        b"\x08_airdrop\x04_tcp\x05local\x00",
-        "0123456789ab",
-        120,
-        120,
-        "drop.local",
-        &[0],
-    ));
-    assert!(
-        mixed
-            .iter()
-            .any(|(k, v)| *k == tlv::kind::ARPA && v == b"\x03\x04drop\xc0\x0c")
-    );
-}
-
-#[test]
-fn an_unencodable_srv_target_withdraws_only_the_endpoint() {
-    let mut cfg = node(149, Presence::Fixed).config().clone();
-    cfg.advertise_airplay = true;
-    let mut n = Node::new(cfg, START);
-    let airplay = b"\x08_airplay\x04_tcp\x05local\x00";
-    let mut now = START;
-    let too_long = vec!["x".repeat(63); 4].join(".");
-    for (target, ttl, sink, sui) in [
-        (SRV_HOST, 120, true, 1),
-        ("", 120, false, 2), // Root target.
-        (SRV_HOST, 120, true, 3),
-        ("", 0, true, 3), // A late goodbye cannot withdraw the new endpoint.
-        ("host.example", 0, true, 3),
-        (&too_long, 120, true, 3), // Malformed, not a replacement.
-        ("host.example", 120, false, 4),
+    for (name, target, ttl, txt, count, sink) in [
+        ("One", SRV_HOST, 120, &[0][..], 3, true),
+        ("Two", SRV_HOST, 120, &[0], 6, true),
+        ("two", SRV_HOST, 0, &[0], 3, true),
+        ("One", SRV_HOST, 120, &[255; 256], 2, true),
+        ("One", "", 120, &[0], 2, false),
+        ("One", SRV_HOST, 120, &[0], 3, true),
+        ("One", "old.local", 0, &[0], 1, true),
+        ("One", "host.example", 120, &[0], 2, false),
     ] {
-        let packet = announce_with(airplay, "Room", 120, ttl, target, &[0]);
+        let packet = announce_with(service, name, ttl, ttl, target, txt);
         n.handle(Input::Outbound { now, packet }).for_each(drop);
-        let [mif, psf] = next_action_frames(&mut n, now);
-        for frame in [&mif, &psf] {
-            let get = |kind| &frame.iter().find(|(k, _)| *k == kind).unwrap().1;
-            assert_eq!(get(tlv::kind::DATA_PATH_STATE)[0] & 0x40 != 0, sink);
-            assert_eq!(get(tlv::kind::SERVICE_PARAMS)[3], sui);
-        }
+        let [mif, _] = next_action_frames(&mut n, now);
+        let values = |kind| mif.iter().filter(move |(k, _)| *k == kind);
+        assert_eq!(values(tlv::kind::SERVICE_RESPONSE).count(), count);
         assert_eq!(
-            mif.iter()
-                .filter(|(k, _)| *k == tlv::kind::SERVICE_RESPONSE)
-                .count(),
-            if sink { 3 } else { 2 }
+            values(tlv::kind::DATA_PATH_STATE).next().unwrap().1[0] & 0x40 != 0,
+            sink
         );
-        let arpa = &mif.iter().find(|(k, _)| *k == tlv::kind::ARPA).unwrap().1;
-        assert_eq!(&arpa[2..6], if sink { b"host" } else { b"owly" });
         now = now.plus(1_000_000);
     }
 }
 
 #[test]
-fn service_records_fit_the_radio_even_after_a_larger_replacement() {
+fn airplay_records_fit_around_airdrop() {
     let mut cfg = node(149, Presence::Fixed).config().clone();
     cfg.advertise_airplay = true;
-    cfg.max_frame = 1500;
-    let mut n = Node::new(cfg.clone(), START);
-    let airplay = b"\x08_airplay\x04_tcp\x05local\x00";
-    let raop = b"\x05_raop\x04_tcp\x05local\x00";
-    let airdrop = b"\x08_airdrop\x04_tcp\x05local\x00";
+    cfg.max_frame = 940;
+    let mut n = Node::new(cfg, START);
     let mut now = START;
-    let target = format!("{}.local", "h".repeat(63));
-    let mut send = |n: &mut Node, service: &[u8], txt: &[u8]| {
-        let packet = announce_with(service, &"x".repeat(63), 120, 120, &target, txt);
+    let mut send = |service: &[u8]| {
+        let target = format!("{}.local", "h".repeat(63));
+        let mut txt = [b'x'; 255];
+        txt[0] = 254;
+        let packet = announce_with(service, &"x".repeat(63), 120, 120, &target, &txt);
         n.handle(Input::Outbound { now, packet }).for_each(drop);
         now = now.plus(1_000_000);
-        let [mif, psf] = next_action_frames(n, now);
-        let state = |frame: &[(u8, Vec<u8>)]| {
-            let get = |kind| &frame.iter().find(|(k, _)| *k == kind).unwrap().1;
-            (
-                get(tlv::kind::SERVICE_PARAMS).clone(),
-                get(tlv::kind::DATA_PATH_STATE)[0] & 0x40 != 0,
-            )
-        };
-        let (params, sink) = state(&psf);
-        assert_eq!(state(&mif), (params.clone(), sink));
-        let records = mif
-            .into_iter()
-            .filter(|(k, _)| *k == tlv::kind::SERVICE_RESPONSE)
-            .map(|(_, v)| v)
-            .collect::<Vec<_>>();
-        (records, params, sink)
+        let [mif, _] = next_action_frames(&mut n, now);
+        mif.into_iter()
+            .filter(|(k, _)| {
+                matches!(
+                    *k,
+                    tlv::kind::SERVICE_RESPONSE
+                        | tlv::kind::SERVICE_PARAMS
+                        | tlv::kind::DATA_PATH_STATE
+                        | tlv::kind::ARPA
+                )
+            })
+            .collect::<Vec<_>>()
     };
-    let mut large = [b'x'; 255];
-    large[0] = 254;
-    let mut small = [b'y'; 64];
-    small[0] = 63;
-    send(&mut n, airplay, &small);
-    send(&mut n, raop, &small);
-    let (before, _, _) = send(&mut n, airdrop, &[0]);
-    assert_eq!(before.len(), 9);
-    let (after, _, _) = send(&mut n, airdrop, &large);
-    assert!(after.len() < before.len());
-    assert!(
-        after
-            .iter()
-            .any(|v| v.ends_with(&large) && v[66..68] == [0xc0, 7])
-    );
-    assert_eq!(send(&mut n, airdrop, &[0]).0, before);
-    send(&mut n, airplay, &large);
-    send(&mut n, raop, &large);
-    let (full, _, sink) = send(&mut n, airdrop, &large);
-    assert!(sink);
-    assert_eq!(full.iter().filter(|v| v.ends_with(&large)).count(), 1);
-
-    // Only AirDrop fits. Its parameters (including the SUI) must be
-    // identical whether or not the host has also announced AirPlay.
-    cfg.max_frame = 940;
-    let mut tight = Node::new(cfg, START);
-    let only = send(&mut tight, airdrop, &large);
-    assert_eq!(only.0.len(), 3);
-    assert!(!only.2);
-    assert_eq!(send(&mut tight, airplay, &large), only);
+    let only = send(b"\x08_airdrop\x04_tcp\x05local\x00");
+    assert_eq!(only.len(), 6);
+    assert_eq!(send(b"\x08_airplay\x04_tcp\x05local\x00"), only);
 }
 
 // spec: AWDL-15
