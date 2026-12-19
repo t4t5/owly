@@ -184,12 +184,10 @@ const ECHO_PAYLOAD: &[u8] = b"owly";
 const PACKET_EXPIRY_US: u64 = 2_000_000;
 /// A held SYN waits this long for its peer to turn valid.
 const SYN_HOLD_US: u64 = 2_000_000;
-/// The host's DNS-SD records are carried for this long after it last
-/// announced them: a receiver repeats its announcement every few seconds
-/// (MDNS-7), and one that has gone without a goodbye stops.
-const SERVICES_EXPIRY_US: u64 = 15_000_000;
-/// Records carried at most: a receiver's are three.
-const MAX_SERVICES: usize = 6;
+/// Room for a PTR, SRV and TXT each for AirDrop, AirPlay and RAOP.
+/// Limit the largest records (TXT) so the MIF still fits in 2304 bytes.
+const MAX_SERVICES: usize = 9;
+const MAX_TXT_RECORDS: usize = 3;
 /// Unicast packets waiting for their peer's slot at most. Beyond it the
 /// oldest is dropped, so a host should stop handing in packets while
 /// [`Node::backlog`] is this long, as legacy stopped reading `awdl0`.
@@ -239,10 +237,10 @@ pub struct Node {
     /// The sync master and its channel, while its sequence has no slot on
     /// ours (a shared radio).
     no_overlap: Option<(MacAddr, u8)>,
-    /// The host's DNS-SD records (MDNS-2), when it last announced one, and
-    /// the SUI, which changes when they do.
+    /// The host's DNS-SD records (MDNS-2) and their deadlines in the same
+    /// order. Only the records go into the action frame.
     services: Vec<Record>,
-    services_heard: Time,
+    service_expiry: Vec<Time>,
     sui: u16,
     stats: Stats,
 }
@@ -269,7 +267,7 @@ impl Node {
             resume: None,
             no_overlap: None,
             services: Vec::new(),
-            services_heard: now,
+            service_expiry: Vec::new(),
             sui: 0,
             stats: Stats::default(),
         }
@@ -546,29 +544,60 @@ impl Node {
         }
     }
 
+    fn remove_service(&mut self, i: usize) {
+        self.services.remove(i);
+        self.service_expiry.remove(i);
+    }
+
+    fn expire_services(&mut self, now: Time) {
+        let before = self.services.len();
+        for i in (0..before).rev() {
+            if now >= self.service_expiry[i] {
+                self.remove_service(i);
+            }
+        }
+        if self.services.len() != before {
+            self.sui = self.sui.wrapping_add(1);
+        }
+    }
+
+    fn room_for(&self, record: &Record) -> bool {
+        let txt = self
+            .services
+            .iter()
+            .filter(|r| matches!(r.data, Data::Txt(_)));
+        self.services.len() < MAX_SERVICES
+            && (!matches!(record.data, Data::Txt(_)) || txt.count() < MAX_TXT_RECORDS)
+    }
+
     /// Takes in the records an mDNS response of the host's announces or
     /// withdraws (MDNS-2).
     fn learn_services(&mut self, now: Time, packet: &Ipv6Packet) {
+        self.expire_services(now);
         let mut changed = false;
-        for (record, alive) in service::announced(&packet.data) {
+        for (record, ttl) in service::announcements(&packet.data) {
             let known = self.services.iter().position(|r| r.replaces(&record));
-            match (known, alive) {
-                (Some(i), false) => {
-                    self.services.remove(i);
+            let expiry = now.plus(u64::from(ttl) * 1_000_000);
+            match (known, ttl != 0) {
+                // A late goodbye for a previous instance must not withdraw
+                // the current browse PTR or a replacement SRV.
+                (Some(i), false) if self.services[i].data.matches(&record.data) => {
+                    self.remove_service(i);
                     changed = true;
                 }
                 (Some(i), true) => {
-                    changed |= self.services[i] != record;
-                    self.services[i] = record;
+                    if !self.services[i].data.matches(&record.data) {
+                        self.services[i] = record;
+                        changed = true;
+                    }
+                    self.service_expiry[i] = expiry;
                 }
-                (None, true) if self.services.len() < MAX_SERVICES => {
+                (None, true) if self.room_for(&record) => {
                     self.services.push(record);
+                    self.service_expiry.push(expiry);
                     changed = true;
                 }
-                (None, _) => {}
-            }
-            if alive {
-                self.services_heard = now;
+                _ => {}
             }
         }
         if changed {
@@ -706,10 +735,6 @@ impl Node {
         self.multicast.retain(|q| !expired(q, PACKET_EXPIRY_US));
         self.stats.dropped_expired += (before - self.unicast.len() - self.multicast.len()) as u64;
         self.held.retain(|q| !expired(q, SYN_HOLD_US));
-        if !self.services.is_empty() && now.since(self.services_heard) > SERVICES_EXPIRY_US {
-            self.services.clear();
-            self.sui = self.sui.wrapping_add(1);
-        }
         let ranking = self.cfg.radio.presence.ranking();
         self.election.run(
             self.peers.values().filter(|p| p.valid).map(|p| &p.election),
@@ -746,6 +771,7 @@ impl Node {
     }
 
     fn action_frame(&mut self, now: Time, subtype: u8) -> Frame {
+        self.expire_services(now);
         let seq = self.next_seq();
         let own = Own {
             addr: self.cfg.addr,

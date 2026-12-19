@@ -531,7 +531,10 @@ fn a_malformed_frame_changes_nothing() {
 /// The host's mDNS announcement of a receiver, or its goodbye (a TTL of 0):
 /// the service's PTR to the instance, and the instance's SRV and TXT.
 fn announcement(instance: &str, ttl: u32) -> Ipv6Packet {
-    let service = b"\x08_airdrop\x04_tcp\x05local\x00";
+    service_announcement(b"\x08_airdrop\x04_tcp\x05local\x00", instance, ttl, ttl)
+}
+
+fn service_announcement(service: &[u8], instance: &str, ttl: u32, srv_ttl: u32) -> Ipv6Packet {
     let mut name = vec![instance.len() as u8];
     name.extend_from_slice(instance.as_bytes());
     name.extend_from_slice(service);
@@ -539,10 +542,10 @@ fn announcement(instance: &str, ttl: u32) -> Ipv6Packet {
     srv.extend_from_slice(b"\x04host\x05local\x00");
     // A response with three answers.
     let mut dns = vec![0, 0, 0x84, 0, 0, 0, 0, 3, 0, 0, 0, 0];
-    for (owner, kind, rdata) in [
-        (&service[..], 12, &name[..]),
-        (&name[..], 33, &srv[..]),
-        (&name[..], 16, &b"\x09flags=137"[..]),
+    for (owner, kind, rdata, ttl) in [
+        (service, 12, &name[..], ttl),
+        (&name[..], 33, &srv[..], srv_ttl),
+        (&name[..], 16, &b"\x09flags=137"[..], ttl),
     ] {
         dns.extend_from_slice(owner);
         dns.extend_from_slice(&[0, kind, 0, 1]);
@@ -658,6 +661,71 @@ fn the_hosts_records_ride_in_action_frames_while_it_announces_them() {
     let [mif, _] = next_action_frames(&mut n, t.plus(17_000_000));
     assert_eq!(value(&mif, 2), Vec::<Vec<u8>>::new());
     assert_eq!(value(&mif, 6), [vec![0, 0, 0, 4, 0, 0, 0, 0, 0]]);
+}
+
+// spec: MDNS-2, T-AWDL-4
+#[test]
+fn airplay_and_raop_keep_their_own_record_lifetimes() {
+    let mut n = node(149, Presence::Fixed);
+    let airplay = b"\x08_airplay\x04_tcp\x05local\x00";
+    let raop = b"\x05_raop\x04_tcp\x05local\x00";
+    let at = |seconds: u64| START.plus(seconds * 1_000_000);
+    let send = |n: &mut Node, now, packet| {
+        n.handle(Input::Outbound { now, packet }).for_each(drop);
+    };
+    let check = |n: &mut Node, now, count, sink, sui| {
+        let [mif, psf] = next_action_frames(n, now);
+        for frame in [&mif, &psf] {
+            let get = |kind| &frame.iter().find(|(k, _)| *k == kind).unwrap().1;
+            assert_eq!(get(tlv::kind::DATA_PATH_STATE)[0] & 0x40 != 0, sink);
+            assert_eq!(get(tlv::kind::SERVICE_PARAMS)[3], sui);
+        }
+        let mut types: Vec<_> = mif
+            .iter()
+            .filter(|(k, _)| *k == tlv::kind::SERVICE_RESPONSE)
+            .map(|(_, v)| {
+                let end = 1 + usize::from(u16::from_le_bytes([v[0], v[1]]));
+                (u16::from_be_bytes([v[end - 2], v[end - 1]]), v[end])
+            })
+            .collect();
+        assert_eq!(types.len(), count);
+        types.sort_unstable();
+        types
+    };
+
+    let hello = service_announcement(airplay, "Room", 4500, 120);
+    let audio = service_announcement(raop, "001122334455@Room", 4500, 120);
+    send(&mut n, at(0), audio.clone());
+    check(&mut n, at(1), 3, false, 1);
+    send(&mut n, at(2), hello.clone());
+    send(&mut n, at(2), announcement("0123456789ab", 120));
+    let all = check(&mut n, at(3), 9, true, 3);
+    assert_eq!(
+        all,
+        [0xc001, 0xc004, 0xc007]
+            .map(|code| [(code, 12), (code, 16), (code, 33)])
+            .concat()
+    );
+    // A new announcement can reuse all three expired AirDrop slots
+    // even if no timer fired since the previous frame.
+    send(&mut n, at(18), announcement("ba9876543210", 120));
+    assert_eq!(check(&mut n, at(19), 9, true, 5), all);
+    check(&mut n, at(34), 6, true, 6);
+    // A stale goodbye and a refresh leave the SUI unchanged.
+    send(&mut n, at(95), service_announcement(airplay, "Old", 0, 0));
+    send(&mut n, at(96), hello.clone());
+    check(&mut n, at(97), 6, true, 6);
+    check(&mut n, at(123), 5, true, 7);
+    // Both SRVs gone, even though both PTRs and TXTs are still live.
+    assert_eq!(
+        check(&mut n, at(217), 4, false, 8),
+        [(0xc001, 12), (0xc001, 16), (0xc004, 12), (0xc004, 16)]
+    );
+    send(&mut n, at(218), hello);
+    send(&mut n, at(218), audio);
+    assert_eq!(check(&mut n, at(219), 6, true, 10), all[..6]);
+    send(&mut n, at(220), service_announcement(airplay, "room", 0, 0));
+    assert_eq!(check(&mut n, at(221), 3, false, 11), all[3..6]);
 }
 
 // spec: AWDL-15

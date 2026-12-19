@@ -454,11 +454,20 @@ pub fn put_ht_capabilities(out: &mut Vec<u8>, ht: &HtCapabilities) {
     });
 }
 
-/// Data Path State with legacy's flags (`0x8f24`), country `X0`, the master
-/// channel in the social channel map, and our AWDL address.
+/// Data Path State with legacy's flags (`0x8f24`) and the AirPlay sink
+/// bit while the host advertises an AirPlay endpoint (§3.2).
 pub fn put_data_path_state(out: &mut Vec<u8>, own: &Own) {
     tlv(out, kind::DATA_PATH_STATE, |v| {
-        v.le16(0x8f24);
+        const AIRPLAY_SINK: u16 = 0x0040;
+        let mut flags = 0x8f24;
+        if own
+            .services
+            .iter()
+            .any(crate::service::Record::is_airplay_sink)
+        {
+            flags |= AIRPLAY_SINK;
+        }
+        v.le16(flags);
         v.extend_from_slice(b"X0\0");
         v.le16(match own.master_channel.0 {
             6 => 0x0001,

@@ -16,14 +16,15 @@ const PTR: u16 = 12;
 const TXT: u16 = 16;
 const SRV: u16 = 33;
 
-/// AirDrop's service, and the name codes for it and for `.local`.
-const AIRDROP: [&[u8]; 3] = [b"_airdrop", b"_tcp", b"local"];
+/// Service Response name codes (§3.2).
 const CODE_OWN_NAME: u16 = 0xc000;
+const CODE_AIRPLAY: u16 = 0xc001;
+const CODE_RAOP: u16 = 0xc004;
 const CODE_AIRDROP: u16 = 0xc007;
 const CODE_LOCAL: u16 = 0xc00c;
 
 /// TXT data longer than this isn't carried: action frames have to stay
-/// small. A receiver's is its flags.
+/// small.
 const MAX_TXT: usize = 255;
 
 /// A DNS name as its labels, without the root.
@@ -43,6 +44,30 @@ pub enum Data {
     Txt(Vec<u8>),
 }
 
+impl Data {
+    /// DNS labels compare without ASCII case, but TXT bytes are opaque.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ptr(a), Self::Ptr(b)) => a.eq_ignore_ascii_case(b),
+            (
+                Self::Srv {
+                    priority: p,
+                    weight: w,
+                    port,
+                    host,
+                },
+                Self::Srv {
+                    priority: p2,
+                    weight: w2,
+                    port: port2,
+                    host: host2,
+                },
+            ) => (p, w, port) == (p2, w2, port2) && host.eq_ignore_ascii_case(host2),
+            _ => self == other,
+        }
+    }
+}
+
 /// One record a node carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -51,6 +76,11 @@ pub struct Record {
 }
 
 impl Record {
+    pub(crate) fn is_airplay_sink(&self) -> bool {
+        matches!(self.data, Data::Srv { port: 1.., .. })
+            && service_code(&self.name) == Some(CODE_AIRPLAY)
+    }
+
     fn kind(&self) -> u16 {
         match self.data {
             Data::Ptr(_) => PTR,
@@ -61,8 +91,22 @@ impl Record {
 
     /// Whether `other` is this record anew: the same name and type.
     pub fn replaces(&self, other: &Record) -> bool {
-        self.kind() == other.kind() && self.name == other.name
+        self.kind() == other.kind() && same_name(&self.name, &other.name)
     }
+}
+
+fn same_name(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn service_code(name: &[Vec<u8>]) -> Option<u16> {
+    [
+        (&b"_airdrop"[..], CODE_AIRDROP),
+        (b"_airplay", CODE_AIRPLAY),
+        (b"_raop", CODE_RAOP),
+    ]
+    .into_iter()
+    .find_map(|(service, code)| ends_with(name, &[service, b"_tcp", b"local"]).then_some(code))
 }
 
 fn ends_with(name: &[Vec<u8>], suffix: &[&[u8]]) -> bool {
@@ -121,15 +165,17 @@ fn put_label(out: &mut Vec<u8>, label: &[u8]) {
     out.extend_from_slice(label);
 }
 
-/// Writes the Service Response TLV's value for one of AirDrop's records.
+/// Writes a Service Response TLV value (MDNS-2). Names without a service
+/// code use the generic `.local` suffix.
 pub fn put_response(out: &mut Vec<u8>, record: &Record) {
     // The labels before the service's name, then its code.
     let mut name = Vec::new();
-    let own = record.name.len().saturating_sub(AIRDROP.len());
+    let (code, suffix) = service_code(&record.name).map_or((CODE_LOCAL, 1), |code| (code, 3));
+    let own = record.name.len().saturating_sub(suffix);
     for label in &record.name[..own] {
         put_label(&mut name, label);
     }
-    name.be16(CODE_AIRDROP);
+    name.be16(code);
     let mut data = Vec::new();
     match &record.data {
         Data::Ptr(instance) => {
@@ -188,12 +234,20 @@ fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-/// The AirDrop records an IPv6 packet of the host's announces, each with
-/// whether it still stands (a TTL of 0 withdraws it): none unless the packet
-/// is an mDNS response. Only what the TLV has a way to write is taken: the
-/// service's PTR to an instance, and the instance's TXT and its SRV to a
-/// host under `.local`.
+/// AirDrop, AirPlay and RAOP records in the host's IPv6 mDNS response
+/// (MDNS-2), each with whether it still stands. A TTL of 0 withdraws it.
+/// The TLV carries a service's PTR to an instance, and that instance's
+/// TXT and SRV to a host under `.local`.
 pub fn announced(packet: &[u8]) -> Vec<(Record, bool)> {
+    announcements(packet)
+        .into_iter()
+        .map(|(record, ttl)| (record, ttl != 0))
+        .collect()
+}
+
+/// Each record and how long to carry it in seconds. AirDrop receivers announce
+/// in bursts (MDNS-7), but other publishers can wait until the TTL is near.
+pub(crate) fn announcements(packet: &[u8]) -> Vec<(Record, u32)> {
     let mut out = Vec::new();
     // No extension headers, UDP, to port 5353, and a response.
     let Some(msg) = packet
@@ -218,7 +272,7 @@ pub fn announced(packet: &[u8]) -> Vec<(Record, bool)> {
         let Some(header) = msg.get(fixed..fixed + 10) else {
             break;
         };
-        let alive = header[4..8] != [0; 4];
+        let ttl = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
         let start = fixed + 10;
         let Some(rdata) =
             msg.get(start..start + u16::from_be_bytes([header[8], header[9]]) as usize)
@@ -226,13 +280,13 @@ pub fn announced(packet: &[u8]) -> Vec<(Record, bool)> {
             break;
         };
         at = start + rdata.len();
-        if !ends_with(&name, &AIRDROP) {
+        let Some(code) = service_code(&name) else {
             continue;
-        }
-        let instance = name.len() == AIRDROP.len() + 1;
+        };
+        let instance = name.len() == 4;
         let data = match (u16::from_be_bytes([header[0], header[1]]), instance) {
-            (PTR, false) if name.len() == AIRDROP.len() => match read_name(msg, start) {
-                Some(mut target) if target.len() == name.len() + 1 && target[1..] == name[..] => {
+            (PTR, false) if name.len() == 3 => match read_name(msg, start) {
+                Some(mut target) if target.len() == 4 && same_name(&target[1..], &name) => {
                     Data::Ptr(target.swap_remove(0))
                 }
                 _ => continue,
@@ -251,7 +305,12 @@ pub fn announced(packet: &[u8]) -> Vec<(Record, bool)> {
             (TXT, true) if rdata.len() <= MAX_TXT => Data::Txt(rdata.to_vec()),
             _ => continue,
         };
-        out.push((Record { name, data }, alive));
+        let ttl = if code == CODE_AIRDROP {
+            ttl.min(15)
+        } else {
+            ttl
+        };
+        out.push((Record { name, data }, ttl));
     }
     out
 }
