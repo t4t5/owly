@@ -195,11 +195,14 @@ allow_untested = false   # run on a card the quirks table doesn't mark tested
 reconnect_after = true   # overrides the driver's reconnect_after_monitor
 country = "DE"           # exclusive modes: the regulatory domain to ask for, else the AP's; with neither, no 5 GHz
 channels = [6]           # exclusive modes: overrides the driver's channel order
+rssi_threshold = -65     # minimum signal in dBm for a new AWDL peer
 aggregation = true       # overrides the driver's rx_ampdu: accept the phone's Block Ack session
 tx_rate = "mcs7"         # overrides the driver's tx_rate: the data frame rate
 hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
 tx_amsdu = true          # send unicast as A-MSDUs where the peer takes them
 ```
+
+`rssi_threshold` takes a negative value in dBm. Owly applies it to AWDL action frames when the radio reports a signal strength. For example, a new peer heard at −82 dBm falls below the default of −65 dBm. Setting `rssi_threshold = -85` admits that peer and others with similarly weak signals. Known peers get 5 dB of leeway.
 
 What Owly does on each Wi-Fi driver comes from [`crates/owly-radio/drivers.toml`](crates/owly-radio/drivers.toml). `/etc/owly/drivers.toml`, in the same format, is read over it, so you can try settings for a new card without rebuilding.
 
