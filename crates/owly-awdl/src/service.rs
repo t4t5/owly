@@ -250,6 +250,10 @@ fn skip_name(msg: &[u8], mut at: usize) -> Option<usize> {
 /// (MDNS-2), each with whether it still stands. A TTL of 0 withdraws it.
 /// The TLV carries a service's PTR to an instance, and that instance's
 /// TXT and SRV to a host under `.local`.
+///
+/// This lists encodable AirDrop records only. It omits TTL durations and
+/// replacements that invalidate a cached record without supplying a new
+/// one. The node handles those updates and optional AirPlay records itself.
 pub fn announced(packet: &[u8]) -> Vec<(Record, bool)> {
     announcements(packet, false)
         .into_iter()

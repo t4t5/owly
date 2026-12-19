@@ -682,7 +682,7 @@ fn the_hosts_records_ride_in_action_frames_while_it_announces_them() {
     assert_eq!(value(&mif, 6), [vec![0, 0, 0, 4, 0, 0, 0, 0, 0]]);
 }
 
-// spec: MDNS-2, T-AWDL-4
+// Experimental AirPlay forwarding (open question 11).
 #[test]
 fn airplay_and_raop_keep_their_own_record_lifetimes() {
     let mut n = node(149, Presence::Fixed);
@@ -757,7 +757,6 @@ fn airplay_and_raop_keep_their_own_record_lifetimes() {
     check(&mut n, at(232), 0, false, 12);
 }
 
-// spec: MDNS-2, T-AWDL-4
 #[test]
 fn shared_browse_names_and_oversized_txt_updates() {
     let mut cfg = node(149, Presence::Fixed).config().clone();
@@ -808,7 +807,6 @@ fn shared_browse_names_and_oversized_txt_updates() {
     );
 }
 
-// spec: MDNS-2, T-AWDL-4
 #[test]
 fn a_root_srv_target_withdraws_only_the_endpoint() {
     let mut cfg = node(149, Presence::Fixed).config().clone();
@@ -842,7 +840,6 @@ fn a_root_srv_target_withdraws_only_the_endpoint() {
     }
 }
 
-// spec: MDNS-2, T-AWDL-4
 #[test]
 fn service_records_fit_the_radio_even_after_a_larger_replacement() {
     let mut cfg = node(149, Presence::Fixed).config().clone();
