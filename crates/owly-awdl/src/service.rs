@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 
 use crate::wire::Put;
 
+const MDNS_PORT: [u8; 2] = 5353u16.to_be_bytes();
+
 /// DNS record types.
 const PTR: u16 = 12;
 const TXT: u16 = 16;
@@ -284,10 +286,11 @@ fn rdata_name(msg: &[u8], start: usize, end: usize) -> Option<Name> {
 
 pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Vec<Change> {
     let mut out = Vec::new();
-    // No extension headers, UDP, to port 5353, and a response.
+    // Multicast and QU replies use port 5353 at both ends (RFC 6762 §6).
+    // Legacy replies to ephemeral ports have shortened TTLs.
     let Some(msg) = packet
         .get(48..)
-        .filter(|_| packet[6] == 17 && packet[42..44] == 5353u16.to_be_bytes())
+        .filter(|_| packet[6] == 17 && packet[40..42] == MDNS_PORT && packet[42..44] == MDNS_PORT)
         .filter(|m| m.len() >= 12 && m[2] & 0x80 != 0)
     else {
         return out;
@@ -484,10 +487,11 @@ mod tests {
         m.extend_from_slice(&ttl.to_be_bytes());
         m.extend_from_slice(&[0, 16]);
         m.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        // IPv6 and UDP headers, of which the next header and the port count.
+        // IPv6 and UDP headers, of which the next header and ports count.
         let mut packet = vec![0u8; 48];
         packet[6] = 17;
-        packet[42..44].copy_from_slice(&5353u16.to_be_bytes());
+        packet[40..42].copy_from_slice(&MDNS_PORT);
+        packet[42..44].copy_from_slice(&MDNS_PORT);
         packet.extend_from_slice(&m);
         packet
     }
@@ -516,6 +520,9 @@ mod tests {
         let mut tcp = announcement(120);
         tcp[6] = 6;
         assert_eq!(announced(&tcp), []);
+        let mut goodbye = announcement(0);
+        goodbye[40..42].copy_from_slice(&53u16.to_be_bytes());
+        assert_eq!(announced(&goodbye), []);
     }
 
     #[test]
