@@ -85,7 +85,7 @@ impl Record {
             && service_code(&self.name) == Some(CODE_AIRPLAY)
     }
 
-    fn kind(&self) -> u16 {
+    pub(crate) fn kind(&self) -> u16 {
         match self.data {
             Data::Ptr(_) => PTR,
             Data::Srv { .. } => SRV,
@@ -255,7 +255,7 @@ pub fn announced(packet: &[u8]) -> Vec<(Record, bool)> {
         .into_iter()
         .filter_map(|change| match change {
             Change::Record(record, ttl) => Some((record, ttl != 0)),
-            Change::ForgetTxt(_) => None,
+            Change::Forget { .. } => None,
         })
         .collect()
 }
@@ -263,8 +263,8 @@ pub fn announced(packet: &[u8]) -> Vec<(Record, bool)> {
 pub(crate) enum Change {
     /// The record and how long to carry it in seconds (zero withdraws it).
     Record(Record, u32),
-    /// An oversized TXT supersedes the previous one without being carried.
-    ForgetTxt(Name),
+    /// A replacement invalidates the previous value without being carried.
+    Forget { name: Name, kind: u16 },
 }
 
 /// The encoded name must fill the rest of RDATA exactly. Only compression
@@ -328,6 +328,11 @@ pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Vec<Change> {
                 _ => continue,
             },
             (SRV, true) if rdata.len() > 6 => match rdata_name(msg, start + 6, at) {
+                // RFC 2782: a root target explicitly declares the service unavailable.
+                Some(target) if target.is_empty() && ttl != 0 => {
+                    out.push(Change::Forget { name, kind: SRV });
+                    continue;
+                }
                 Some(mut target) if target.len() == 2 && ends_with(&target, &[b"local"]) => {
                     Data::Srv {
                         priority: u16::from_be_bytes([rdata[0], rdata[1]]),
@@ -340,7 +345,7 @@ pub(crate) fn announcements(packet: &[u8], airplay: bool) -> Vec<Change> {
             },
             (TXT, true) if rdata.len() <= MAX_TXT => Data::Txt(rdata.to_vec()),
             (TXT, true) if ttl != 0 => {
-                out.push(Change::ForgetTxt(name));
+                out.push(Change::Forget { name, kind: TXT });
                 continue;
             }
             _ => continue,

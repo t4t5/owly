@@ -551,8 +551,10 @@ fn announce_with(
     name.extend_from_slice(service);
     let mut srv = vec![0, 0, 0, 0, 0x22, 0x43];
     srv.push(host.len() as u8);
-    srv.extend_from_slice(host);
-    srv.extend_from_slice(b"\x05local\x00");
+    if !host.is_empty() {
+        srv.extend_from_slice(host);
+        srv.extend_from_slice(b"\x05local\x00");
+    }
     // A response with three answers.
     let mut dns = vec![0, 0, 0x84, 0, 0, 0, 0, 3, 0, 0, 0, 0];
     for (owner, kind, rdata, ttl) in [
@@ -582,16 +584,20 @@ fn announce_with(
 fn next_action_frames(n: &mut Node, t: Time) -> [Vec<(u8, Vec<u8>)>; 2] {
     let mut found = [None, None];
     let mut t = t;
-    while found.iter().any(Option::is_none) {
+    for _ in 0..256 {
         let a = tick(n, t);
         for f in transmits(&a) {
             if let Ok(frame::Received::Action { subtype, tlvs, .. }) = frame::parse(&f.bytes) {
+                assert!(f.bytes.len() <= n.config().max_frame);
                 let tlvs = tlv::tlvs(tlvs)
                     .map(|t| t.unwrap())
                     .map(|t| (t.kind, t.value.to_vec()))
                     .collect();
                 found[usize::from(subtype == subtype::PSF)] = Some(tlvs);
             }
+        }
+        if found.iter().all(Option::is_some) {
+            break;
         }
         t = t.plus(TU);
     }
@@ -800,6 +806,104 @@ fn shared_browse_names_and_oversized_txt_updates() {
             .iter()
             .any(|(k, v)| *k == tlv::kind::ARPA && v == b"\x03\x04drop\xc0\x0c")
     );
+}
+
+// spec: MDNS-2, T-AWDL-4
+#[test]
+fn a_root_srv_target_withdraws_only_the_endpoint() {
+    let mut cfg = node(149, Presence::Fixed).config().clone();
+    cfg.advertise_airplay = true;
+    let mut n = Node::new(cfg, START);
+    let airplay = b"\x08_airplay\x04_tcp\x05local\x00";
+    let mut now = START;
+    for (host, ttl, sink, sui) in [
+        (&b"host"[..], 120, true, 1),
+        (b"", 120, false, 2),
+        (b"host", 120, true, 3),
+        (b"", 0, true, 3), // A late goodbye cannot withdraw the new endpoint.
+    ] {
+        let packet = announce_with(airplay, "Room", 120, ttl, host, &[0]);
+        n.handle(Input::Outbound { now, packet }).for_each(drop);
+        let [mif, psf] = next_action_frames(&mut n, now);
+        for frame in [&mif, &psf] {
+            let get = |kind| &frame.iter().find(|(k, _)| *k == kind).unwrap().1;
+            assert_eq!(get(tlv::kind::DATA_PATH_STATE)[0] & 0x40 != 0, sink);
+            assert_eq!(get(tlv::kind::SERVICE_PARAMS)[3], sui);
+        }
+        assert_eq!(
+            mif.iter()
+                .filter(|(k, _)| *k == tlv::kind::SERVICE_RESPONSE)
+                .count(),
+            if sink { 3 } else { 2 }
+        );
+        let arpa = &mif.iter().find(|(k, _)| *k == tlv::kind::ARPA).unwrap().1;
+        assert_eq!(&arpa[2..6], if sink { b"host" } else { b"owly" });
+        now = now.plus(1_000_000);
+    }
+}
+
+// spec: MDNS-2, T-AWDL-4
+#[test]
+fn service_records_fit_the_radio_even_after_a_larger_replacement() {
+    let mut cfg = node(149, Presence::Fixed).config().clone();
+    cfg.advertise_airplay = true;
+    cfg.max_frame = 1500;
+    let mut n = Node::new(cfg.clone(), START);
+    let airplay = b"\x08_airplay\x04_tcp\x05local\x00";
+    let raop = b"\x05_raop\x04_tcp\x05local\x00";
+    let airdrop = b"\x08_airdrop\x04_tcp\x05local\x00";
+    let mut now = START;
+    let mut send = |n: &mut Node, service: &[u8], txt: &[u8]| {
+        let packet = announce_with(service, &"x".repeat(63), 120, 120, &[b'h'; 63], txt);
+        n.handle(Input::Outbound { now, packet }).for_each(drop);
+        now = now.plus(1_000_000);
+        let [mif, psf] = next_action_frames(n, now);
+        let state = |frame: &[(u8, Vec<u8>)]| {
+            let get = |kind| &frame.iter().find(|(k, _)| *k == kind).unwrap().1;
+            (
+                get(tlv::kind::SERVICE_PARAMS).clone(),
+                get(tlv::kind::DATA_PATH_STATE)[0] & 0x40 != 0,
+            )
+        };
+        let (params, sink) = state(&psf);
+        assert_eq!(state(&mif), (params.clone(), sink));
+        let records = mif
+            .into_iter()
+            .filter(|(k, _)| *k == tlv::kind::SERVICE_RESPONSE)
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>();
+        (records, params, sink)
+    };
+    let mut large = [b'x'; 255];
+    large[0] = 254;
+    let mut small = [b'y'; 64];
+    small[0] = 63;
+    send(&mut n, airplay, &small);
+    send(&mut n, raop, &small);
+    let (before, _, _) = send(&mut n, airdrop, &[0]);
+    assert_eq!(before.len(), 9);
+    let (after, _, _) = send(&mut n, airdrop, &large);
+    assert!(after.len() < before.len());
+    assert!(
+        after
+            .iter()
+            .any(|v| v.ends_with(&large) && v[66..68] == [0xc0, 7])
+    );
+    assert_eq!(send(&mut n, airdrop, &[0]).0, before);
+    send(&mut n, airplay, &large);
+    send(&mut n, raop, &large);
+    let (full, _, sink) = send(&mut n, airdrop, &large);
+    assert!(sink);
+    assert_eq!(full.iter().filter(|v| v.ends_with(&large)).count(), 1);
+
+    // Only AirDrop fits. Its parameters (including the SUI) must be
+    // identical whether or not the host has also announced AirPlay.
+    cfg.max_frame = 940;
+    let mut tight = Node::new(cfg, START);
+    let only = send(&mut tight, airdrop, &large);
+    assert_eq!(only.0.len(), 3);
+    assert!(!only.2);
+    assert_eq!(send(&mut tight, airplay, &large), only);
 }
 
 // spec: AWDL-15

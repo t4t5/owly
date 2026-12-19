@@ -190,7 +190,7 @@ const PACKET_EXPIRY_US: u64 = 2_000_000;
 /// A held SYN waits this long for its peer to turn valid.
 const SYN_HOLD_US: u64 = 2_000_000;
 /// Room for a PTR, SRV and TXT each for AirDrop, AirPlay and RAOP.
-/// Limit the largest records (TXT) so the MIF still fits in 2304 bytes.
+/// These bounds limit the cache. The encoded MIF has a separate byte budget.
 const MAX_SERVICES: usize = 9;
 const MAX_TXT_RECORDS: usize = 3;
 /// Unicast packets waiting for their peer's slot at most. Beyond it the
@@ -242,10 +242,10 @@ pub struct Node {
     /// The sync master and its channel, while its sequence has no slot on
     /// ours (a shared radio).
     no_overlap: Option<(MacAddr, u8)>,
-    /// The host's DNS-SD records (MDNS-2) and their deadlines in the same
-    /// order. Only the records go into the action frame.
+    /// The host's DNS-SD records (MDNS-2) and their deadlines.
+    learned: Vec<(Record, Time)>,
+    /// The subset that fits in a MIF, shared by every action frame.
     services: Vec<Record>,
-    service_expiry: Vec<Time>,
     sui: u16,
     stats: Stats,
 }
@@ -272,7 +272,7 @@ impl Node {
             resume: None,
             no_overlap: None,
             services: Vec::new(),
-            service_expiry: Vec::new(),
+            learned: Vec::new(),
             sui: 0,
             stats: Stats::default(),
         }
@@ -549,36 +549,58 @@ impl Node {
         }
     }
 
-    fn remove_service(&mut self, i: usize) {
-        self.services.remove(i);
-        self.service_expiry.remove(i);
+    fn expire_services(&mut self, now: Time) {
+        let before = self.learned.len();
+        self.learned.retain(|(_, expiry)| now < *expiry);
+        if self.learned.len() != before {
+            self.select_services(now);
+        }
     }
 
-    fn expire_services(&mut self, now: Time) {
-        let before = self.services.len();
-        for i in (0..before).rev() {
-            if now >= self.service_expiry[i] {
-                self.remove_service(i);
+    /// Reuse the wire encoder on changes only. Besides the records, the
+    /// ARPA name and Service Parameters can change the size of a MIF.
+    fn select_services(&mut self, now: Time) {
+        let mut records: Vec<_> = self.learned.iter().map(|(r, _)| r.clone()).collect();
+        while !records.is_empty() {
+            let mif = self.encode_action(now, 0, frame::subtype::MIF, &records);
+            if mif.len() <= self.cfg.max_frame {
+                break;
             }
+            // Keep AirDrop first, then prefer endpoints to TXT metadata.
+            // A record left out here may fit after another one expires.
+            let (i, _) = records
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, r)| {
+                    let txt = match &r.data {
+                        Data::Txt(bytes) => Some(bytes.len()),
+                        _ => None,
+                    };
+                    (!r.is_airdrop(), txt)
+                })
+                .unwrap();
+            records.remove(i);
         }
-        if self.services.len() != before {
+        if self.services != records {
+            self.services = records;
             self.sui = self.sui.wrapping_add(1);
         }
     }
 
     fn room_for(&self, record: &Record) -> bool {
         if !self.cfg.advertise_airplay {
-            return self.services.len() < 6;
+            return self.learned.len() < 6;
         }
         let txt = matches!(record.data, Data::Txt(_));
+        let records = self.learned.iter().map(|(r, _)| r);
         let is_txt = |r: &&Record| matches!(r.data, Data::Txt(_));
-        if self.services.len() >= MAX_SERVICES
-            || (txt && self.services.iter().filter(is_txt).count() >= MAX_TXT_RECORDS)
+        if self.learned.len() >= MAX_SERVICES
+            || (txt && records.clone().filter(is_txt).count() >= MAX_TXT_RECORDS)
         {
             return false;
         }
         // Reserve one PTR, SRV and TXT for AirDrop regardless of arrival order.
-        let other = self.services.iter().filter(|r| !r.is_airdrop());
+        let other = records.filter(|r| !r.is_airdrop());
         record.is_airdrop()
             || (other.clone().count() < MAX_SERVICES - 3
                 && (!txt || other.filter(is_txt).count() < MAX_TXT_RECORDS - 1))
@@ -594,50 +616,50 @@ impl Node {
         self.expire_services(now);
         let mut changed = false;
         for change in changes {
-            let (record, ttl) = match change {
-                Change::Record(record, ttl) => (record, ttl),
-                Change::ForgetTxt(name) => {
-                    if let Some(i) = self.services.iter().position(|r| {
-                        matches!(r.data, Data::Txt(_)) && service::same_name(&r.name, &name)
-                    }) {
-                        self.remove_service(i);
-                        changed = true;
+            let (record, ttl) =
+                match change {
+                    Change::Record(record, ttl) => (record, ttl),
+                    Change::Forget { name, kind } => {
+                        if let Some(i) = self.learned.iter().position(|(r, _)| {
+                            r.kind() == kind && service::same_name(&r.name, &name)
+                        }) {
+                            self.learned.remove(i);
+                            changed = true;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
-            let known = self.services.iter().position(|r| r.replaces(&record));
+                };
+            let known = self.learned.iter().position(|(r, _)| r.replaces(&record));
             let expiry = now.plus(u64::from(ttl) * 1_000_000);
             match (known, ttl != 0) {
                 // A late goodbye for a previous instance must not withdraw
                 // the current browse PTR or a replacement SRV.
-                (Some(i), false) if self.services[i].data.matches(&record.data) => {
-                    self.remove_service(i);
+                (Some(i), false) if self.learned[i].0.data.matches(&record.data) => {
+                    self.learned.remove(i);
                     changed = true;
                 }
                 (Some(i), true) => {
-                    if !self.services[i].data.matches(&record.data) {
-                        self.services[i] = record;
+                    if !self.learned[i].0.data.matches(&record.data) {
+                        self.learned[i].0 = record;
                         changed = true;
                     }
-                    self.service_expiry[i] = expiry;
+                    self.learned[i].1 = expiry;
                 }
                 (None, true) if self.room_for(&record) => {
-                    self.services.push(record);
-                    self.service_expiry.push(expiry);
+                    self.learned.push((record, expiry));
                     changed = true;
                 }
                 _ => {}
             }
         }
         if changed {
-            self.sui = self.sui.wrapping_add(1);
+            self.select_services(now);
         }
     }
 
     /// ARPA names just one host. Prefer AirDrop regardless of arrival order.
-    fn host_name(&self) -> &str {
-        self.services
+    fn host_name<'a>(&'a self, services: &'a [Record]) -> &'a str {
+        services
             .iter()
             .filter_map(|r| match &r.data {
                 Data::Srv { host, .. } => Some((!r.is_airdrop(), core::str::from_utf8(host).ok()?)),
@@ -683,8 +705,7 @@ impl Node {
             }
         }
         if now >= self.next_psf {
-            let f = self.action_frame(now, frame::subtype::PSF);
-            out.push(Action::Transmit { at: now, frame: f });
+            self.send_action(now, frame::subtype::PSF, out);
             let interval = PSF_INTERVAL_TU as u64 * TU;
             while self.next_psf <= now {
                 self.next_psf = self.next_psf.plus(interval);
@@ -692,8 +713,7 @@ impl Node {
         }
         if now >= self.next_mif {
             // In the middle of the slot.
-            let f = self.action_frame(now, frame::subtype::MIF);
-            out.push(Action::Transmit { at: now, frame: f });
+            self.send_action(now, frame::subtype::MIF, out);
             self.next_mif = now.plus(self.clock.next_slot_us(now) + SLOT_US / 2);
         }
         if self.cfg.neighbour_echo && now >= self.next_echo {
@@ -769,7 +789,11 @@ impl Node {
             self.peers.values().filter(|p| p.valid).map(|p| &p.election),
             ranking,
         );
+        let width = self.sequence.encoding.size();
         self.adopt_sequence();
+        if self.sequence.encoding.size() != width {
+            self.select_services(now);
+        }
     }
 
     /// The sequence to advertise: derived from the sync master's, as the
@@ -799,12 +823,10 @@ impl Node {
         };
     }
 
-    fn action_frame(&mut self, now: Time, subtype: u8) -> Frame {
-        self.expire_services(now);
-        let seq = self.next_seq();
+    fn encode_action(&self, now: Time, seq: u16, subtype: u8, services: &[Record]) -> Vec<u8> {
         let own = Own {
             addr: self.cfg.addr,
-            name: self.host_name(),
+            name: self.host_name(services),
             devclass: DEVCLASS,
             channel: self.cfg.radio.channel.0,
             master_channel: self.cfg.radio.channel,
@@ -814,20 +836,31 @@ impl Node {
             sequence: &self.sequence,
             election: &self.election,
             ht: Some(HT),
-            services: &self.services,
+            services,
             sui: self.sui,
         };
         let mif = subtype == frame::subtype::MIF;
-        let bytes = frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {
+        frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {
             tlv::put_all(out, &own, mif)
-        });
+        })
+    }
+
+    fn send_action(&mut self, now: Time, subtype: u8, out: &mut Vec<Action>) {
+        self.expire_services(now);
+        let seq = self.next_seq();
+        let bytes = self.encode_action(now, seq, subtype, &self.services);
+        if bytes.len() > self.cfg.max_frame {
+            // Even the mandatory fields don't fit.
+            return;
+        }
         self.stats.tx_action += 1;
-        Frame {
+        let frame = Frame {
             bytes,
             to: MacAddr::BROADCAST,
             rate: TxRate::BASIC,
             no_ack: false,
-        }
+        };
+        out.push(Action::Transmit { at: now, frame });
     }
 
     /// The channel we're on in slot `slot` as far as sending goes.
