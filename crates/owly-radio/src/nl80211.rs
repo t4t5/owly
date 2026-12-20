@@ -18,6 +18,8 @@ const CMD_SET_INTERFACE: u8 = 6;
 const CMD_NEW_INTERFACE: u8 = 7;
 const CMD_DEL_INTERFACE: u8 = 8;
 const CMD_START_AP: u8 = 15;
+const CMD_NEW_STATION: u8 = 19;
+const CMD_DEL_STATION: u8 = 20;
 const CMD_REQ_SET_REG: u8 = 27;
 const CMD_GET_REG: u8 = 31;
 const CMD_JOIN_IBSS: u8 = 43;
@@ -34,6 +36,9 @@ const ATTR_BEACON_INTERVAL: u16 = 12;
 const ATTR_DTIM_PERIOD: u16 = 13;
 const ATTR_BEACON_HEAD: u16 = 14;
 const ATTR_BEACON_TAIL: u16 = 15;
+const ATTR_STA_AID: u16 = 16;
+const ATTR_STA_LISTEN_INTERVAL: u16 = 18;
+const ATTR_STA_SUPPORTED_RATES: u16 = 19;
 const ATTR_WIPHY_BANDS: u16 = 22;
 const ATTR_MNTR_FLAGS: u16 = 23;
 const ATTR_SUPPORTED_IFTYPES: u16 = 32;
@@ -44,6 +49,7 @@ const ATTR_WIPHY_CHANNEL_TYPE: u16 = 39;
 const ATTR_SSID: u16 = 52;
 const ATTR_AUTH_TYPE: u16 = 53;
 const ATTR_FREQ_FIXED: u16 = 60;
+const ATTR_STA_FLAGS2: u16 = 67;
 const ATTR_AP_ISOLATE: u16 = 96;
 const ATTR_INTERFACE_COMBINATIONS: u16 = 120;
 const ATTR_SOFTWARE_IFTYPES: u16 = 121;
@@ -73,6 +79,9 @@ const CHAN_HT20: u32 = 1;
 const CHAN_WIDTH_20: u32 = 1;
 const AUTHTYPE_OPEN_SYSTEM: u32 = 0;
 const HIDDEN_SSID_NOT_IN_USE: u32 = 0;
+// Station flags, as bit numbers.
+const STA_FLAG_AUTHORIZED: u32 = 1;
+const STA_FLAG_WME: u32 = 3;
 const FEATURE_ACTIVE_MONITOR: u32 = 1 << 17;
 
 /// An interface type, as nl80211 numbers them.
@@ -510,6 +519,22 @@ impl Nl80211 {
         self.genl.request(CMD_DISCONNECT, 0, &a).map(drop)
     }
 
+    /// Adds `mac` to AP or group owner `ifindex` as an authorized station
+    /// with association ID `aid`, so the driver sends it data. cfg80211
+    /// marks it authenticated and associated, as for a station that joined.
+    pub fn add_station(&mut self, ifindex: u32, mac: MacAddr, aid: u16) -> io::Result<()> {
+        self.genl
+            .request(CMD_NEW_STATION, 0, &new_station(ifindex, mac, aid))
+            .map(drop)
+    }
+
+    /// Removes a station from `ifindex`.
+    pub fn del_station(&mut self, ifindex: u32, mac: MacAddr) -> io::Result<()> {
+        let mut a = Attrs::new();
+        a.u32(ATTR_IFINDEX, ifindex).bytes(ATTR_MAC, &mac.0);
+        self.genl.request(CMD_DEL_STATION, 0, &a).map(drop)
+    }
+
     /// The global regulatory domain's country code (`00` for the world).
     pub fn regdom(&mut self) -> io::Result<Option<String>> {
         let msgs = self.genl.request(CMD_GET_REG, 0, &Attrs::new())?;
@@ -524,6 +549,26 @@ impl Nl80211 {
         a.str(ATTR_REG_ALPHA2, alpha2);
         self.genl.request(CMD_REQ_SET_REG, 0, &a).map(drop)
     }
+}
+
+/// `NEW_STATION` for an AWDL peer: authorized, with WME and 802.11a/g's
+/// OFDM rates, which both bands have. Capabilities such as HT would go
+/// here too.
+fn new_station(ifindex: u32, mac: MacAddr, aid: u16) -> Attrs {
+    /// 6 to 54 Mbit/s, in 500 kbit/s units.
+    const RATES: [u8; 8] = [12, 18, 24, 36, 48, 72, 96, 108];
+    let flags: u32 = 1 << STA_FLAG_AUTHORIZED | 1 << STA_FLAG_WME;
+    let mut a = Attrs::new();
+    a.u32(ATTR_IFINDEX, ifindex)
+        .bytes(ATTR_MAC, &mac.0)
+        .u16(ATTR_STA_AID, aid)
+        .u16(ATTR_STA_LISTEN_INTERVAL, 10)
+        .bytes(ATTR_STA_SUPPORTED_RATES, &RATES)
+        .bytes(
+            ATTR_STA_FLAGS2,
+            &[flags.to_ne_bytes(), flags.to_ne_bytes()].concat(),
+        );
+    a
 }
 
 const GO_SSID: &[u8] = b"DIRECT-owly";
@@ -573,7 +618,7 @@ fn go_beacon(mac: MacAddr, channel: u8) -> (Vec<u8>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::netlink::attr;
+    use crate::netlink::{attr, u32_at};
 
     /// Element IDs, if `ies` is a well-formed run of elements.
     fn elements(ies: &[u8]) -> Option<Vec<u8>> {
@@ -604,6 +649,19 @@ mod tests {
         let (head, tail) = go_beacon(mac, 44);
         assert_eq!(elements(&head[36..]).unwrap(), [0, 1], "no DS on 5 GHz");
         assert_eq!(tail[2 + 26 + 2], 44, "HT operation's primary channel");
+    }
+
+    #[test]
+    fn a_peer_station_is_authorized_with_wme() {
+        let mac: MacAddr = "86:08:04:8a:2b:f4".parse().unwrap();
+        let a = new_station(5, mac, 3);
+        assert_eq!(attr(&a.0, ATTR_MAC), Some(&mac.0[..]));
+        assert_eq!(attr(&a.0, ATTR_STA_AID), Some(&3u16.to_ne_bytes()[..]));
+        let f = attr(&a.0, ATTR_STA_FLAGS2).unwrap();
+        // Mask and set: authorized and WME, the rest left to cfg80211.
+        assert_eq!((u32_at(f, 0), u32_at(f, 4)), (0x0a, 0x0a));
+        let rates = attr(&a.0, ATTR_STA_SUPPORTED_RATES).unwrap();
+        assert!(rates.iter().all(|r| *r >= 12), "no CCK rates on 5 GHz");
     }
 
     fn monitor_flags(kind: Kind, new: bool) -> Option<Vec<u8>> {

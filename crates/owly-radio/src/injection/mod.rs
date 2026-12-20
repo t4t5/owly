@@ -26,13 +26,14 @@
 
 mod setup;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::radio::{Backend, Capabilities, Error, Link, LinkState, PeerInfo};
+use crate::radio::{Backend, Capabilities, Error, Link, LinkState, MacAddr, PeerInfo};
 
 use crate::config::{CONFIG, Config};
 use crate::journal::Journal;
@@ -264,6 +265,8 @@ impl Injection {
             prepared.hostapd,
             prepared.rejoin,
             prepared.beside,
+            prepared.stations.map(Stations::on),
+            peers.clone(),
             node.failed(),
             stopped,
             state_tx,
@@ -346,15 +349,105 @@ impl Backend for Injection {
     }
 }
 
+/// Peers registered as stations on the interface their frames are sent
+/// from, exclusive mode's hidden AP, where the driver's `peer_stations`
+/// asks for them.
+struct Stations {
+    iface: String,
+    /// Each registered peer's association ID.
+    aids: BTreeMap<MacAddr, u16>,
+}
+
+impl Stations {
+    /// The most peers registered at once, and so the highest association
+    /// ID given. Firmware station tables are small, and a transfer has one
+    /// peer.
+    const MAX: u16 = 32;
+
+    fn on(iface: String) -> Self {
+        Stations {
+            iface,
+            aids: BTreeMap::new(),
+        }
+    }
+
+    /// Registers the peers not yet registered, each with the lowest free
+    /// association ID, and removes those no longer valid. A peer the driver
+    /// won't register is logged, and tried again when the peers next
+    /// change; its data goes out as it would without a station.
+    async fn sync(&mut self, ops: &Arc<dyn Ops>, peers: &[PeerInfo]) {
+        let gone: Vec<MacAddr> = self
+            .aids
+            .keys()
+            .filter(|mac| !peers.iter().any(|p| p.mac == **mac))
+            .copied()
+            .collect();
+        for mac in gone {
+            self.aids.remove(&mac);
+            self.remove(ops, mac).await;
+        }
+        for p in peers {
+            if self.aids.contains_key(&p.mac) {
+                continue;
+            }
+            let Some(aid) = (1..=Self::MAX).find(|a| !self.aids.values().any(|v| v == a)) else {
+                tracing::warn!(
+                    "{} has {} peer stations already; {} gets none",
+                    self.iface,
+                    Self::MAX,
+                    p.mac
+                );
+                continue;
+            };
+            let (ops, iface, mac) = (ops.clone(), self.iface.clone(), p.mac);
+            let added =
+                tokio::task::spawn_blocking(move || ops.add_station(&iface, mac, aid)).await;
+            match added {
+                Ok(Ok(())) => tracing::info!("{mac} registered on {}, AID {aid}", self.iface),
+                Ok(Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Ok(Err(e)) => {
+                    tracing::warn!("couldn't register {mac} on {}: {e}", self.iface);
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            self.aids.insert(mac, aid);
+        }
+    }
+
+    /// Removes every station, before teardown takes the interface.
+    async fn clear(&mut self, ops: &Arc<dyn Ops>) {
+        for mac in std::mem::take(&mut self.aids).into_keys() {
+            self.remove(ops, mac).await;
+        }
+    }
+
+    async fn remove(&self, ops: &Arc<dyn Ops>, mac: MacAddr) {
+        let (ops, iface) = (ops.clone(), self.iface.clone());
+        let removed = tokio::task::spawn_blocking(move || ops.del_station(&iface, mac)).await;
+        // Gone already, or the interface with it.
+        if let Ok(Err(e)) = removed
+            && e.kind() != io::ErrorKind::NotFound
+            && e.raw_os_error() != Some(nix::libc::ENODEV)
+        {
+            tracing::debug!("couldn't remove {mac} from {}: {e}", self.iface);
+        }
+    }
+}
+
 /// Watches AWDL, the monitor interface, hostapd and a concurrent session's
 /// station until told to stop, and reports the first of them to fail as the
-/// link lost; `awdl0` lasts as long as AWDL does. Hands hostapd back, for
-/// reaping once the journal has stopped it.
+/// link lost; `awdl0` lasts as long as AWDL does. Keeps `stations` to the
+/// valid peers. Hands hostapd back, for reaping once the journal has
+/// stopped it.
+#[allow(clippy::too_many_arguments)]
 async fn supervise(
     ops: Arc<dyn Ops>,
     mut hostapd: Option<Child>,
     rejoin: Option<(String, u32, Duration)>,
     beside: Option<Beside>,
+    mut stations: Option<Stations>,
+    mut peers: watch::Receiver<Vec<PeerInfo>>,
     mut failed: watch::Receiver<Option<String>>,
     mut stopped: watch::Receiver<bool>,
     state: watch::Sender<LinkState>,
@@ -365,6 +458,10 @@ async fn supervise(
         t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         t
     });
+    if let Some(s) = &mut stations {
+        let now = peers.borrow_and_update().clone();
+        s.sync(&ops, &now).await;
+    }
     let mut unanswered = 0;
     let lost = |why: String| {
         tracing::warn!("link lost: {why}");
@@ -379,6 +476,12 @@ async fn supervise(
     loop {
         tokio::select! {
             _ = stopped.changed() => break,
+            Ok(()) = peers.changed(), if stations.is_some() => {
+                let now = peers.borrow_and_update().clone();
+                if let Some(s) = &mut stations {
+                    s.sync(&ops, &now).await;
+                }
+            }
             Ok(()) = failed.changed() => {
                 if let Some(why) = failed.borrow_and_update().clone() {
                     lost(why);
@@ -437,6 +540,9 @@ async fn supervise(
                 }
             }
         }
+    }
+    if let Some(s) = &mut stations {
+        s.clear(&ops).await;
     }
     hostapd
 }

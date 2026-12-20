@@ -37,6 +37,9 @@ pub(crate) struct Prepared {
     pub rejoin: Option<(String, u32, Duration)>,
     /// The station a concurrent session runs beside.
     pub beside: Option<Beside>,
+    /// The hidden AP to register each valid peer on as a station, when the
+    /// driver's `peer_stations` asks for that.
+    pub stations: Option<String>,
 }
 
 /// The connected station a concurrent session runs beside, and its AP's
@@ -295,8 +298,10 @@ impl Setup<'_> {
             channel: Channel(channel),
             presence: Presence::Fixed,
         };
+        let stations = (hostapd.is_some() && self.station.quirk.peer_stations).then(|| AP.into());
         let mut prepared = self.finish(mode, radio, sta_mac, Announce::FIXED, hostapd);
         prepared.rejoin = rejoin;
+        prepared.stations = stations;
         Ok(prepared)
     }
 
@@ -342,6 +347,7 @@ impl Setup<'_> {
             hostapd,
             rejoin: None,
             beside: None,
+            stations: None,
         }
     }
 
@@ -522,9 +528,14 @@ impl Setup<'_> {
         let run = &self.settings.run_dir;
         let conf = run.file("hostapd.conf");
         let log = run.file("hostapd.log");
+        let accept = self
+            .station
+            .quirk
+            .hidden_ap_open
+            .then(|| run.file("hostapd.accept"));
         for &f in freqs {
             let channel = social_channel(f).expect("a social channel");
-            write_hostapd_conf(&conf, channel)
+            write_hostapd_conf(&conf, channel, accept.as_deref())
                 .map_err(|e| Error::no_radio(format!("{}: {e}", conf.display())))?;
             let mut child = spawn_hostapd(&hostapd, &conf, &log)
                 .map_err(|e| Error::no_radio(format!("Couldn't start hostapd: {e}")))?;
@@ -644,26 +655,43 @@ fn cell_mac(ops: &dyn Ops, iface: &str, mac: MacAddr) {
     }
 }
 
-/// A hidden, WPA2-protected AP with a random name and passphrase, so
-/// nothing ever joins it: it's there for its MAC to ACK the phone.
-fn write_hostapd_conf(path: &Path, channel: u8) -> std::io::Result<()> {
+/// A hidden AP with a random name that nothing ever joins: it's there for
+/// its MAC to ACK the phone. It's WPA2 with a random passphrase, or with
+/// `accept` (the driver's `hidden_ap_open`), open, with that empty file as
+/// its MAC accept list, so hostapd turns every station away.
+fn write_hostapd_conf(path: &Path, channel: u8, accept: Option<&Path>) -> std::io::Result<()> {
     use std::io::Write;
     let mut random = [0u8; 20];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut random)?;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let conf = format!(
-        "interface={AP}\ndriver=nl80211\nssid=owly-{}\nignore_broadcast_ssid=1\nhw_mode={}\nchannel={channel}\nieee80211n=1\nbeacon_int=1000\nwpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase={}\n",
+    let mut conf = format!(
+        "interface={AP}\ndriver=nl80211\nssid=owly-{}\nignore_broadcast_ssid=1\nhw_mode={}\nchannel={channel}\nieee80211n=1\nbeacon_int=1000\n",
         hex(&random[..4]),
         if channel == 6 { "g" } else { "a" },
-        hex(&random[4..]),
     );
-    let mut f = std::fs::OpenOptions::new()
+    match accept {
+        Some(accept) => {
+            private_file(accept)?;
+            conf += &format!("macaddr_acl=1\naccept_mac_file={}\n", accept.display());
+        }
+        None => {
+            conf += &format!(
+                "wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase={}\n",
+                hex(&random[4..])
+            );
+        }
+    }
+    private_file(path)?.write_all(conf.as_bytes())
+}
+
+/// `path`, created readable only by its owner, or emptied.
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(path)?;
-    f.write_all(conf.as_bytes())
+        .open(path)
 }
 
 /// hostapd in the foreground, in a process group of its own, logging to

@@ -45,6 +45,18 @@
 #                the driver can LDPC-encode injected frames, for owly-awdl's
 #                rate selection (not used yet)
 #                (default false)
+#   peer_stations
+#                register each AWDL peer as an authorized station on
+#                exclusive mode's hidden AP, for drivers that then send
+#                injected data to it on their data path rather than one
+#                firmware command per frame (default false). Firmware can
+#                hold data to a station of a WPA2 AP until its keys are
+#                installed, which never happens for a peer: set
+#                hidden_ap_open with it then
+#   hidden_ap_open
+#                run exclusive mode's hidden AP open rather than WPA2, with
+#                an empty MAC accept list so nothing can join it (default
+#                false)
 #   issues       known problems, one sentence each, which the probe reports
 #   notes        the hardware, and what was observed
 
