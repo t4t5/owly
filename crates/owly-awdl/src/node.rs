@@ -18,6 +18,7 @@ use crate::frame::{self, Frame, Received};
 use crate::ip::Ipv6Packet;
 use crate::peer::{Peer, PeerInfo};
 use crate::rate::TxRate;
+use crate::service::{self, AirPlayChange, Data, Record};
 use crate::sync::{Clock, MULTICAST_GUARD_US, SLOT_US, UNICAST_GUARD_US};
 use crate::tlv::{self, Advert, HtCapabilities, Own};
 use crate::{MacAddr, TU, Time};
@@ -111,6 +112,10 @@ pub struct Config {
     pub accept_addba: bool,
     /// Send unicast packets to one peer as A-MSDUs, up to the peer's limit.
     pub amsdu: bool,
+    /// Carry the host's AirPlay and RAOP announcements in action frames
+    /// (MDNS-2, open question 11). Off by default. The host must run a
+    /// receiver and refresh its records within 120 seconds.
+    pub advertise_airplay: bool,
     /// The largest frame the radio takes, MAC header included.
     pub max_frame: usize,
     /// Peers heard more weakly than this, in dBm, aren't taken on; known
@@ -138,6 +143,7 @@ impl Config {
             no_ack,
             accept_addba: false,
             amsdu: false,
+            advertise_airplay: false,
             max_frame: 2304,
             rssi_threshold: Some(-65),
             neighbour_echo: true,
@@ -188,6 +194,12 @@ const ECHO_PAYLOAD: &[u8] = b"owly";
 const PACKET_EXPIRY_US: u64 = 2_000_000;
 /// A held SYN waits this long for its peer to turn valid.
 const SYN_HOLD_US: u64 = 2_000_000;
+/// The host's DNS-SD records are carried for this long after it last
+/// announced them: a receiver repeats its announcement every few seconds
+/// (MDNS-7), and one that has gone without a goodbye stops.
+const SERVICES_EXPIRY_US: u64 = 15_000_000;
+/// Records carried at most: a receiver's are three.
+const MAX_SERVICES: usize = 6;
 /// Unicast packets waiting for their peer's slot at most. Beyond it the
 /// oldest is dropped, so a host should stop handing in packets while
 /// [`Node::backlog`] is this long, as legacy stopped reading `awdl0`.
@@ -237,6 +249,14 @@ pub struct Node {
     /// The sync master and its channel, while its sequence has no slot on
     /// ours (a shared radio).
     no_overlap: Option<(MacAddr, u8)>,
+    /// AirDrop announces in bursts (MDNS-7).
+    services: Vec<Record>,
+    services_heard: Time,
+    /// AirPlay and RAOP publishers refresh each record independently.
+    airplay: Vec<(Record, Time)>,
+    /// Records selected for both MIF and PSF, with AirDrop first.
+    advertised: Vec<Record>,
+    sui: u16,
     stats: Stats,
 }
 
@@ -261,6 +281,11 @@ impl Node {
             echo_seq: 0,
             resume: None,
             no_overlap: None,
+            advertised: Vec::new(),
+            services: Vec::new(),
+            services_heard: now,
+            airplay: Vec::new(),
+            sui: 0,
             stats: Stats::default(),
         }
     }
@@ -536,10 +561,141 @@ impl Node {
         }
     }
 
+    /// AirDrop announces by multicast (MDNS-2). AirPlay and RAOP can
+    /// also refresh records in unicast replies to QU questions.
+    fn learn_services(&mut self, now: Time, packet: &Ipv6Packet) {
+        let updates = service::announcements(&packet.data, self.cfg.advertise_airplay);
+        if updates.airdrop.is_empty() && updates.airplay.is_empty() {
+            return;
+        }
+        let mut changed = self.expire_airplay(now);
+        for change in updates.airplay {
+            changed |= self.learn_airplay(now, change);
+        }
+        if packet.dst.is_multicast() {
+            changed |= self.learn_airdrop(now, updates.airdrop);
+        }
+        if changed {
+            self.select_services(now);
+        }
+    }
+
+    fn learn_airdrop(&mut self, now: Time, records: Vec<(Record, bool)>) -> bool {
+        let mut changed = false;
+        for (record, alive) in records {
+            let known = self.services.iter().position(|r| r.replaces(&record));
+            match (known, alive) {
+                (Some(i), false) => {
+                    self.services.remove(i);
+                    changed = true;
+                }
+                (Some(i), true) => {
+                    changed |= self.services[i] != record;
+                    self.services[i] = record;
+                }
+                (None, true) if self.services.len() < MAX_SERVICES => {
+                    self.services.push(record);
+                    changed = true;
+                }
+                (None, _) => {}
+            }
+            if alive {
+                self.services_heard = now;
+            }
+        }
+        changed
+    }
+
+    fn learn_airplay(&mut self, now: Time, change: AirPlayChange) -> bool {
+        let known = self.airplay.iter().position(|(r, _)| change.replaces(r));
+        match (known, change) {
+            (Some(i), AirPlayChange::Forget(..) | AirPlayChange::Record(_, 0)) => {
+                self.airplay.remove(i);
+            }
+            (Some(i), AirPlayChange::Record(record, ttl)) => {
+                self.airplay[i].1 = now.plus(u64::from(ttl) * 1_000_000);
+                if self.airplay[i].0.data.matches(&record.data) {
+                    return false;
+                }
+                self.airplay[i].0 = record;
+            }
+            (None, AirPlayChange::Record(record, ttl))
+                if ttl != 0 && self.airplay.len() < MAX_SERVICES =>
+            {
+                self.airplay
+                    .push((record, now.plus(u64::from(ttl) * 1_000_000)));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn expire_airplay(&mut self, now: Time) -> bool {
+        let before = self.airplay.len();
+        self.airplay.retain(|(_, expiry)| now < *expiry);
+        self.airplay.len() != before
+    }
+
+    /// AirDrop keeps its space and its ARPA name. Fit optional records in
+    /// the remaining bytes, omitting the largest TXTs first.
+    fn select_services(&mut self, now: Time) {
+        if !self.cfg.advertise_airplay {
+            self.sui = self.sui.wrapping_add(1);
+            return;
+        }
+        let optional = self.airplay.iter().map(|(r, _)| r);
+        let all = self.services.iter().chain(optional.clone());
+        let arpa = self.host_name(all.clone()).as_bytes();
+        let mut records: Vec<_> = all.cloned().collect();
+        // MDNS-2 associates only the ARPA name with this node's address.
+        for srv in optional {
+            if let Data::Srv { host, .. } = &srv.data
+                && !host.eq_ignore_ascii_case(arpa)
+            {
+                records.retain(|r| !r.belongs_to(&srv.name));
+            }
+        }
+        while records.len() > self.services.len() {
+            let mif = self.encode_action(now, 0, frame::subtype::MIF, &records);
+            if mif.len() <= self.cfg.max_frame {
+                break;
+            }
+            let (i, _) = records
+                .iter()
+                .enumerate()
+                .skip(self.services.len())
+                .max_by_key(|(_, r)| match &r.data {
+                    Data::Txt(bytes) => Some(bytes.len()),
+                    _ => None,
+                })
+                .unwrap();
+            records.remove(i);
+        }
+        if self.advertised != records {
+            self.advertised = records;
+            self.sui = self.sui.wrapping_add(1);
+        }
+    }
+
+    /// The host name for the ARPA TLV. While the host's records are
+    /// carried, the host their SRV names: that is the name a peer has for
+    /// the host, and this node the one it can reach it through.
+    fn host_name<'a>(&'a self, mut services: impl Iterator<Item = &'a Record>) -> &'a str {
+        services
+            .find_map(|r| match &r.data {
+                Data::Srv { host, .. } => core::str::from_utf8(host).ok(),
+                _ => None,
+            })
+            .unwrap_or(&self.cfg.name)
+    }
+
     fn enqueue(&mut self, now: Time, packet: Ipv6Packet, out: &mut Vec<Action>) {
         if packet.dst == self.cfg.addr {
             out.push(Action::Deliver(packet));
             return;
+        }
+        if packet.dst.is_multicast() || self.cfg.advertise_airplay {
+            self.learn_services(now, &packet);
         }
         let queue = if packet.dst.is_multicast() {
             if self.multicast.len() == MULTICAST_QUEUE {
@@ -650,12 +806,23 @@ impl Node {
         self.multicast.retain(|q| !expired(q, PACKET_EXPIRY_US));
         self.stats.dropped_expired += (before - self.unicast.len() - self.multicast.len()) as u64;
         self.held.retain(|q| !expired(q, SYN_HOLD_US));
+        let expired =
+            !self.services.is_empty() && now.since(self.services_heard) > SERVICES_EXPIRY_US;
+        if expired {
+            self.services.clear();
+        }
         let ranking = self.cfg.radio.presence.ranking();
         self.election.run(
             self.peers.values().filter(|p| p.valid).map(|p| &p.election),
             ranking,
         );
+        let width = self.sequence.encoding.size();
         self.adopt_sequence();
+        // A change in channel encoding alters the space left in the MIF.
+        let resized = !self.airplay.is_empty() && self.sequence.encoding.size() != width;
+        if self.expire_airplay(now) || expired || resized {
+            self.select_services(now);
+        }
     }
 
     /// The sequence to advertise: derived from the sync master's, as the
@@ -685,11 +852,10 @@ impl Node {
         };
     }
 
-    fn action_frame(&mut self, now: Time, subtype: u8) -> Frame {
-        let seq = self.next_seq();
+    fn encode_action(&self, now: Time, seq: u16, subtype: u8, services: &[Record]) -> Vec<u8> {
         let own = Own {
             addr: self.cfg.addr,
-            name: &self.cfg.name,
+            name: self.host_name(services.iter()),
             devclass: DEVCLASS,
             channel: self.cfg.radio.channel.0,
             master_channel: self.cfg.radio.channel,
@@ -699,11 +865,26 @@ impl Node {
             sequence: &self.sequence,
             election: &self.election,
             ht: Some(HT),
+            services,
+            sui: self.sui,
         };
         let mif = subtype == frame::subtype::MIF;
-        let bytes = frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {
+        frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {
             tlv::put_all(out, &own, mif)
-        });
+        })
+    }
+
+    fn action_frame(&mut self, now: Time, subtype: u8) -> Frame {
+        if self.expire_airplay(now) {
+            self.select_services(now);
+        }
+        let seq = self.next_seq();
+        let records = if self.cfg.advertise_airplay {
+            &self.advertised
+        } else {
+            &self.services
+        };
+        let bytes = self.encode_action(now, seq, subtype, records);
         self.stats.tx_action += 1;
         Frame {
             bytes,
