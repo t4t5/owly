@@ -76,6 +76,16 @@ pub struct Record {
 }
 
 impl Record {
+    /// PTRs name their instance in the target, SRV and TXT in the owner.
+    pub(crate) fn belongs_to(&self, instance: &Name) -> bool {
+        match &self.data {
+            Data::Ptr(target) => instance.split_first().is_some_and(|(label, service)| {
+                target.eq_ignore_ascii_case(label) && same_name(&self.name, service)
+            }),
+            _ => same_name(&self.name, instance),
+        }
+    }
+
     pub(crate) fn is_airplay_sink(&self) -> bool {
         matches!(self.data, Data::Srv { port: 1.., .. })
             && service_code(&self.name) == Some(CODE_AIRPLAY)

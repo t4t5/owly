@@ -758,6 +758,14 @@ fn airplay_and_raop_keep_their_own_record_lifetimes() {
     send(&mut n, at(114), service_announcement(airplay, "room", 0, 0));
     assert_eq!(check(&mut n, at(115), 3, false, 9), all[3..6]);
     check(&mut n, at(232), 0, false, 10);
+
+    // ARPA can name only one host. A conflicting receiver stays cached
+    // and becomes visible when AirDrop expires.
+    let play = announce_with(airplay, "Room", 120, 120, "play.local", &[0]);
+    send(&mut n, at(233), play);
+    send(&mut n, at(234), announcement("0123456789ab", 120));
+    assert_eq!(check(&mut n, at(235), 3, false, 12), all[6..]);
+    assert_eq!(check(&mut n, at(250), 3, true, 13), all[..3]);
 }
 
 #[test]

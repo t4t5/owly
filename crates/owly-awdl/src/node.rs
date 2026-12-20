@@ -638,8 +638,18 @@ impl Node {
             self.sui = self.sui.wrapping_add(1);
             return;
         }
-        let mut records = self.services.clone();
-        records.extend(self.airplay.iter().map(|(r, _)| r.clone()));
+        let optional = self.airplay.iter().map(|(r, _)| r);
+        let all = self.services.iter().chain(optional.clone());
+        let arpa = self.host_name(all.clone()).as_bytes();
+        let mut records: Vec<_> = all.cloned().collect();
+        // MDNS-2 associates only the ARPA name with this node's address.
+        for srv in optional {
+            if let Data::Srv { host, .. } = &srv.data
+                && !host.eq_ignore_ascii_case(arpa)
+            {
+                records.retain(|r| !r.belongs_to(&srv.name));
+            }
+        }
         while records.len() > self.services.len() {
             let mif = self.encode_action(now, 0, frame::subtype::MIF, &records);
             if mif.len() <= self.cfg.max_frame {
@@ -665,9 +675,8 @@ impl Node {
     /// The host name for the ARPA TLV. While the host's records are
     /// carried, the host their SRV names: that is the name a peer has for
     /// the host, and this node the one it can reach it through.
-    fn host_name<'a>(&'a self, services: &'a [Record]) -> &'a str {
+    fn host_name<'a>(&'a self, mut services: impl Iterator<Item = &'a Record>) -> &'a str {
         services
-            .iter()
             .find_map(|r| match &r.data {
                 Data::Srv { host, .. } => core::str::from_utf8(host).ok(),
                 _ => None,
@@ -841,7 +850,7 @@ impl Node {
     fn encode_action(&self, now: Time, seq: u16, subtype: u8, services: &[Record]) -> Vec<u8> {
         let own = Own {
             addr: self.cfg.addr,
-            name: self.host_name(services),
+            name: self.host_name(services.iter()),
             devclass: DEVCLASS,
             channel: self.cfg.radio.channel.0,
             master_channel: self.cfg.radio.channel,
