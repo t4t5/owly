@@ -58,6 +58,18 @@ pub struct Quirk {
     /// firmware stops sending to its stations from the cell's first beacon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ibss_rejoin_secs: Option<u64>,
+    /// Register each valid peer as an associated, authorized station on
+    /// exclusive mode's hidden AP, for drivers that send injected data
+    /// frames to a station they know on their data path rather than one
+    /// firmware command per frame. Such firmware can hold data to a station
+    /// of a WPA2 AP until its keys are installed, which never happens for a
+    /// peer: `hidden_ap_open` then goes with it.
+    #[serde(default)]
+    pub peer_stations: bool,
+    /// Run exclusive mode's hidden AP open rather than WPA2, with an empty
+    /// MAC accept list so that nothing can join it.
+    #[serde(default)]
+    pub hidden_ap_open: bool,
     /// Known problems on this hardware, one sentence each, for the person
     /// at the computer. The probe reports them.
     #[serde(default)]
@@ -290,6 +302,25 @@ mod tests {
             let (q, _) = quirks.get("iwlwifi", Some(id));
             assert!(!q.unicast_groups, "unexpected workaround for {id}");
             assert_eq!(q.ibss_rejoin_secs, None);
+        }
+    }
+
+    #[test]
+    fn peer_stations_and_an_open_ap_are_off_unless_asked_for() {
+        let text = r#"
+            [drivers.ath12k_wifi7_pci]
+            status = "untested"
+            mode = "exclusive"
+        "#;
+        let quirks = Quirks::parse(text).unwrap();
+        let (q, _) = quirks.get("ath12k_wifi7_pci", None);
+        assert!(!q.peer_stations && !q.hidden_ap_open);
+        let both = format!("{text}peer_stations = true\nhidden_ap_open = true\n");
+        let quirks = Quirks::parse(&both).unwrap();
+        let (q, _) = quirks.get("ath12k_wifi7_pci", None);
+        assert!(q.peer_stations && q.hidden_ap_open);
+        for (name, q) in packaged().drivers.iter().chain(&packaged().devices) {
+            assert!(!q.peer_stations && !q.hidden_ap_open, "{name}");
         }
     }
 

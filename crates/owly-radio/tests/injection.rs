@@ -24,6 +24,8 @@ use tokio::sync::watch;
 const STATION: &str = "wlan0";
 const STATION_MAC: &str = "aa:bb:cc:dd:ee:01";
 const PHONE: &str = "86:08:04:8a:2b:f4";
+/// A peer the fake driver won't register as a station.
+const REFUSED: &str = "5a:02:2d:ee:ce:e6";
 const UUID: &str = "8d2c9f8e-1b4f-4d47-9a45-3b0c2a6f1e10";
 
 struct Iface {
@@ -328,6 +330,18 @@ impl Ops for FakeOps {
         self.ifaces.lock().unwrap().get_mut(iface).unwrap().freq = Some(freq);
         Ok(())
     }
+    /// Refuses the second peer, as a driver out of station slots would.
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16) -> io::Result<()> {
+        self.call(format!("station {iface} {mac} {aid}"));
+        if mac == REFUSED.parse().unwrap() {
+            return Err(io::Error::other("ENOSPC"));
+        }
+        Ok(())
+    }
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()> {
+        self.call(format!("del station {iface} {mac}"));
+        Ok(())
+    }
     fn leave_ibss(&self, iface: &str) -> io::Result<()> {
         self.call(format!("leave {iface}"));
         if let Some(i) = self.ifaces.lock().unwrap().get_mut(iface) {
@@ -389,6 +403,8 @@ struct Fx {
     ops: Arc<FakeOps>,
     /// What AWDL was last started with, and whether it still runs.
     awdl: Arc<Mutex<Option<(owly_awdl::Config, bool)>>>,
+    /// Where AWDL publishes its valid peers, the phone at first.
+    peers: Arc<Mutex<Option<watch::Sender<Vec<PeerInfo>>>>>,
 }
 
 /// AWDL as the backend runs it: makes `awdl0` and hears the phone, until
@@ -442,6 +458,7 @@ impl Fx {
             dir,
             ops: Arc::new(ops),
             awdl: Arc::default(),
+            peers: Arc::default(),
         }
     }
 
@@ -472,6 +489,7 @@ impl Fx {
     fn backend_with(&self, settings: Settings) -> Injection {
         let dir = self.dir.path().to_path_buf();
         let started = self.awdl.clone();
+        let published = self.peers.clone();
         let start: StartAwdl = Arc::new(move |monitor, tap, cfg, peers| {
             assert_eq!((monitor, tap), (MONITOR, "awdl0"));
             *started.lock().unwrap() = Some((cfg, true));
@@ -483,6 +501,7 @@ impl Fx {
                 rssi: None,
             };
             peers.send_replace(vec![phone]);
+            *published.lock().unwrap() = Some(peers);
             let (fail, failed) = watch::channel(None);
             if dir.join("awdl.fail").exists() {
                 std::thread::spawn(move || {
@@ -978,6 +997,92 @@ async fn exclusive_mode_runs_a_hidden_ap_without_ad_hoc_mode() {
     assert!(!hostapd.alive());
     assert!(fx.since(calls.len()).contains(&format!("del {AP}")));
     assert_eq!(*link.state.borrow(), LinkState::Up);
+}
+
+/// Waits for the fake system to be asked for `call`.
+async fn called(fx: &Fx, call: &str) {
+    for _ in 0..200 {
+        if fx.ops.calls().iter().any(|c| c == call) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never asked for {call:?}: {:?}", fx.ops.calls());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_stations_registers_each_peer_on_an_open_hidden_ap() {
+    let fx = Fx::with(|o| {
+        o.driver = "rtw89_8852bu".into();
+        o.wiphy
+            .lock()
+            .unwrap()
+            .iftypes
+            .retain(|t| *t != IfType::Adhoc);
+    });
+    let overrides = fx.dir.path().join("drivers.toml");
+    std::fs::write(
+        &overrides,
+        "[drivers.rtw89_8852bu]\nstatus = \"tested\"\nmode = \"exclusive\"\npeer_stations = true\nhidden_ap_open = true\n",
+    )
+    .unwrap();
+    let mut settings = fx.settings();
+    settings.quirks = Quirks::load(&overrides).unwrap();
+    let mut backend = fx.backend_with(settings);
+    backend.up().await.unwrap();
+    let channel = fx.awdl().radio.channel.0;
+    let conf =
+        std::fs::read_to_string(fx.dir.path().join(format!("hostapd.conf.{channel}"))).unwrap();
+    // Open, but nothing can join: hidden, with an empty accept list.
+    let accept = fx.run().file("hostapd.accept");
+    for line in [
+        "ignore_broadcast_ssid=1",
+        "macaddr_acl=1",
+        &format!("accept_mac_file={}", accept.display()),
+    ] {
+        assert!(conf.lines().any(|l| l == line), "{line} in {conf}");
+    }
+    assert!(!conf.contains("wpa"), "{conf}");
+    assert_eq!(std::fs::read(&accept).unwrap(), b"");
+
+    called(&fx, &format!("station {AP} {PHONE} 1")).await;
+    let peers = fx.peers.lock().unwrap().clone().unwrap();
+    let phone = peers.borrow()[0].clone();
+    let peer = |mac: &str| PeerInfo {
+        mac: mac.parse().unwrap(),
+        name: "Mac".into(),
+        devclass: 1,
+        rssi: None,
+    };
+    let other = "5a:02:2d:ee:ce:01";
+    // A refused peer leaves its ID free and the rest registered.
+    peers.send_replace(vec![phone.clone(), peer(REFUSED), peer(other)]);
+    called(&fx, &format!("station {AP} {REFUSED} 2")).await;
+    called(&fx, &format!("station {AP} {other} 2")).await;
+    // A peer that goes is removed, and its ID given to the next.
+    peers.send_replace(vec![peer(other)]);
+    called(&fx, &format!("del station {AP} {PHONE}")).await;
+    let third = "5a:02:2d:ee:ce:02";
+    peers.send_replace(vec![peer(other), peer(third)]);
+    called(&fx, &format!("station {AP} {third} 1")).await;
+
+    let from = fx.ops.calls().len();
+    backend.down().await.unwrap();
+    let after = fx.since(from);
+    let removed = |mac: &str| {
+        after
+            .iter()
+            .position(|c| *c == format!("del station {AP} {mac}"))
+    };
+    let ap_gone = after.iter().position(|c| *c == format!("del {AP}"));
+    assert!(
+        removed(other) < ap_gone && removed(third) < ap_gone,
+        "{after:?}"
+    );
+    assert!(
+        removed(other).is_some() && removed(third).is_some(),
+        "{after:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -68,6 +68,11 @@ pub trait Ops: Send + Sync {
     fn leave_ibss(&self, iface: &str) -> io::Result<()>;
     /// Starts a P2P group owner on `freq` (HT20), beaconing as `mac`.
     fn start_go(&self, iface: &str, freq: u32, mac: MacAddr) -> io::Result<()>;
+    /// Registers an AWDL peer as an authorized station, with association
+    /// ID `aid`, on the AP or group owner `iface`, without it having joined.
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16) -> io::Result<()>;
+    /// Removes a station from `iface`.
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()>;
     /// Sets `/proc/sys/<key>`, with `key` in slashes.
     fn sysctl(&self, key: &str, value: &str) -> io::Result<()>;
     /// mt76's debugfs directory for this wiphy.
@@ -292,6 +297,14 @@ impl Ops for System {
 
     fn start_go(&self, iface: &str, freq: u32, mac: MacAddr) -> io::Result<()> {
         Nl80211::open()?.start_go(self.ifindex(iface)?, freq, mac)
+    }
+
+    fn add_station(&self, iface: &str, mac: MacAddr, aid: u16) -> io::Result<()> {
+        Nl80211::open()?.add_station(self.ifindex(iface)?, mac, aid)
+    }
+
+    fn del_station(&self, iface: &str, mac: MacAddr) -> io::Result<()> {
+        Nl80211::open()?.del_station(self.ifindex(iface)?, mac)
     }
 
     fn sysctl(&self, key: &str, value: &str) -> io::Result<()> {
