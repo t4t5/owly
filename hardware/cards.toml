@@ -168,7 +168,7 @@ tested_on = ["XPS 16, `8086:e440`, Arch (kernel 7.2)"]
 name = "Intel BE200"
 driver = "iwlwifi"
 ids = ["8086:272b"]
-status = "✅ Exclusive"
+status = "✅ Exclusive; concurrent untested"
 tested_on = ["GEEKOM IT13 Max, `8086:272b`, Omarchy 4.0.4 (kernel 7.2.5)"]
 
 [[card]]

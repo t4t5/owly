@@ -242,6 +242,11 @@ mod tests {
         assert_eq!(source, Source::Device);
         assert_eq!((q.status, q.mode), (Status::Tested, Mode::Concurrent));
         assert_eq!(q.channels, [6]);
+        // So does the BE200.
+        let (q, source) = quirks.get("iwlwifi", Some("8086:272b"));
+        assert_eq!(source, Source::Device);
+        assert_eq!((q.status, q.mode), (Status::Tested, Mode::Concurrent));
+        assert_eq!(q.channels, [6]);
         // The MT7927 runs on the MT7925's driver, but isn't heard.
         let (q, source) = quirks.get("mt7925e", Some("14c3:7927"));
         assert_eq!(source, Source::Device);

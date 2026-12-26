@@ -559,6 +559,19 @@ fn mt7612u(o: &mut FakeOps) {
     w.iftypes.retain(|t| *t != IfType::Adhoc);
 }
 
+/// The BE200 reports the AX211's combinations: Wi-Fi stays on its channel.
+#[test]
+fn probe_finds_the_be200_concurrent() {
+    let fx = Fx::with(|o| {
+        ax211(o);
+        o.device = Some("8086:272b".into());
+    });
+    let caps = fx.backend().probe();
+    assert_eq!(caps.missing, []);
+    assert_eq!(caps.status, Some(Status::Tested));
+    assert_eq!(caps.mode, Some(Mode::Concurrent));
+}
+
 #[test]
 fn probe_finds_the_mt7925_ready() {
     let fx = Fx::new();
