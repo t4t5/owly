@@ -105,6 +105,15 @@ issues = [
 ]
 notes = "Intel AX211 (XPS 9320, 8086:51f0, kernel 7.2.8, firmware 89.d2579d43.0), with legacy omdrop-owl's version of this mode: Wi-Fi stayed on 36 with the GO on 6, and both directions worked with an iPhone. One 3.4 MB photo from the phone stalled (HTTP 408). The driver warns about injecting while unassociated."
 
+[devices."8086:272b"]
+status = "tested"
+mode = "concurrent"
+channels = [6]
+issues = [
+    "The radio stops if Wi-Fi roams or its gateway stops answering.",
+]
+notes = "Intel BE200 (8086:272b), on iwlmld. Tested in exclusive mode only, on kernels 7.2.5 and 7.3.4, which it still runs with Wi-Fi disconnected. Concurrent mode has yet to be tried with a phone: the driver reports the same combination as the AX211's, a station and a P2P group owner on two channels."
+
 [devices."8086:095a"]
 status = "broken"
 mode = "exclusive"
