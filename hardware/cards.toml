@@ -34,6 +34,13 @@ status = "✅ Exclusive"
 tested_on = ["`0e8d:7612` (kernel 7.2.9)"]
 
 [[card]]
+name = "Ralink RT5572 (USB)"
+driver = "rt2800usb"
+ids = ["148f:5572"]
+status = "❓ Untested"
+tested_on = []
+
+[[card]]
 name = "Realtek RTL8822BE"
 driver = "rtw88_8822be"
 ids = ["10ec:b822"]

@@ -1,0 +1,62 @@
+{
+  "owly": "0.5.0",
+  "time": 1798437248,
+  "kernel": "7.3.9-arch1-Watanare-T2-1-t2",
+  "os": "CachyOS",
+  "machine": "Apple Inc. MacBookAir9,1",
+  "driver": "rt2800usb",
+  "device": "148f:5572",
+  "status": "untested",
+  "mode": "exclusive",
+  "channel": 149,
+  "transfers": "owly",
+  "steps": [
+    {
+      "step": "probe",
+      "result": "pass",
+      "detail": "ready"
+    },
+    {
+      "step": "NetworkManager",
+      "result": "pass",
+      "detail": "leaves Owly's interfaces alone"
+    },
+    {
+      "step": "baseline",
+      "result": "skipped",
+      "detail": "Wi-Fi has no default route"
+    },
+    {
+      "step": "start",
+      "result": "pass",
+      "ms": 645
+    },
+    {
+      "step": "phone heard",
+      "result": "pass"
+    },
+    {
+      "step": "shown on the phone",
+      "result": "pass"
+    },
+    {
+      "step": "phone -> computer",
+      "result": "pass"
+    },
+    {
+      "step": "computer -> phone",
+      "result": "pass",
+      "ms": 19891
+    },
+    {
+      "step": "stop",
+      "result": "pass",
+      "ms": 484
+    }
+  ],
+  "wifi": {
+    "baseline": null,
+    "window": null,
+    "after": null
+  }
+}
