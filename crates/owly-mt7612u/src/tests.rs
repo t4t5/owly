@@ -141,14 +141,19 @@ fn it_starts_on_each_channel() {
         let state = sim.state();
         assert!(state.now - before < ms(1000));
         assert!(state.patch_runs && state.firmware_runs);
-        let tuned = format!("{:02x}0000000202e000", channel.0);
-        assert!(state.trace.iter().any(|line| line.ends_with(&tuned)));
+        // 40 MHz wide on 5 GHz, where the MCU gets the middle.
+        let tuned = match channel.0 {
+            6 => "060000000202e000",
+            44 => "2e0001000202e100",
+            _ => "970001000202e100",
+        };
+        assert!(state.trace.iter().any(|line| line.ends_with(tuned)));
         // It sends and receives, for our address, and has room for frames.
         assert_eq!(state.registers[&0x1004], 0xc);
         assert_eq!(state.registers[&0x1400], 0x0001_7f97);
         assert_eq!(state.registers[&0x1008], 0x0000_0002);
         assert_eq!(state.registers[&0x100c], 0x00ff_0100);
-        assert_eq!(state.endpoints[&RX].queue.len(), 128);
+        assert_eq!(state.endpoints[&RX].queue.len(), 256);
         drop(state);
         drop(radio);
     }
@@ -348,6 +353,8 @@ fn eeprom(board: [u8; 4]) -> [u8; 512] {
         &[0x91, 0x93, 0xc3, 0xc4, 0, 0x95, 0xc5, 0xc6, 0, 0x97],
     );
     put(0xf9, &[0x9a, 0, 0x2b, 0, 0, 0, 0x37]);
+    // What 40 MHz adds on 2.4 GHz, which has none, and on 5 GHz.
+    put(0x50, &[0xc7, 0x82]);
     // Each chain's power, on channels 6, 44 and 149.
     put(0x56, &[1, 2, 0x36, 0x81, 0xc2, 0xc3]);
     put(0x5c, &[1, 2, 0x38, 0x84, 0xc5, 0xc6]);
@@ -439,10 +446,10 @@ fn power_and_signal_are_the_kernels() {
     let cases = [
         (BOARDS[0], 6, 33, 0x2f2f, [0x0c0d_0e0f, 0x0b0d_0a0b, 0x0a0c_0708, 0x0b0d_0506,
             0x0708, 0x0907_090a, 0x0909_0005, 0x0909_0007], [-45, -46]),
-        (BOARDS[0], 44, 21, 0x1815, [0x090b_0b0c, 0x080a_0507, 0x0709_0405, 0x080a_0203,
+        (BOARDS[0], 44, 21, 0x1613, [0x090b_0b0c, 0x080a_0507, 0x0709_0405, 0x080a_0203,
             0x0405, 0x0004_0005, 0x0002, 0x0004], [-62, -63]),
-        (BOARDS[0], 149, 15, 0x1d10, [0x0404_0404, 0x0404_0404, 0x0404_0404, 0x0404_0203,
-            0x0404, 0x0004_0004, 0x0002, 0x0004], [-66, -67]),
+        (BOARDS[0], 149, 15, 0x1b0e, [0x0606_0606, 0x0606_0506, 0x0606_0405, 0x0606_0203,
+            0x0405, 0x0004_0005, 0x0002, 0x0004], [-66, -67]),
         (BOARDS[1], 6, 6, 0x1914, [0; 8], [-62, -63]),
         (BOARDS[1], 44, 15, 0x1512, [0; 8], [-43, -44]),
         (BOARDS[1], 149, 6, 0x0d00, [0x3b3b_3b3b, 0x3b3b_3b3b, 0x3b3b_3b3b, 0x3b3b_3b3b,

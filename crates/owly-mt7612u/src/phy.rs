@@ -8,7 +8,7 @@
 // mt76x2/usb_phy.c, mt76x2/phy.c, mt76x02_phy.c, mt76x02_phy.h, mt76x02_mac.c.
 
 //! Tuning the radio. The kernel can go from channel to channel; this is its
-//! first tuning after a start, for 20 MHz.
+//! first tuning after a start, for 20 MHz on 2.4 GHz and 40 MHz on 5 GHz.
 
 use owly_awdl::Channel;
 
@@ -22,6 +22,10 @@ use crate::usb::Usb;
 impl<U: Usb> Chip<U> {
     /// Tunes to `channel`, and sets the power to send with to at most
     /// `max_dbm`. The MAC has to be stopped, and is on for sending then.
+    ///
+    /// On 5 GHz it takes the 20 MHz above as well. owly announces that a node
+    /// hears frames of 40 MHz, and an iPhone sends them there. Of those a
+    /// radio 20 MHz wide only gets the last tries, at the lowest rates.
     pub fn set_channel(
         &mut self,
         eeprom: &Eeprom,
@@ -50,12 +54,18 @@ impl<U: Usb> Chip<U> {
             TX_BAND_CFG_5G | TX_BAND_CFG_2G | TX_BAND_CFG_UPPER_40M,
             band,
         )?;
-        self.set_field(core(1), CORE_R1_BW, 0)?;
-        self.modify(agc(0), AGC_R0_BW | AGC_R0_CTRL_CHAN, 1 << 12)?;
+        // The width, for each its own way, and which part is `channel`: the
+        // lowest.
+        let (core_width, agc_width) = if is_5ghz { (2, 3) } else { (0, 1) };
+        self.set_field(core(1), CORE_R1_BW, core_width)?;
+        let agc_width = agc_width << AGC_R0_BW.trailing_zeros();
+        self.modify(agc(0), AGC_R0_BW | AGC_R0_CTRL_CHAN, agc_width)?;
         self.set_field(txbe(0), TXBE_R0_CTRL_CHAN, 0)?;
         self.set_field(EXT_CCA_CFG, bits(0, 12), 0x1e4)?;
-        self.switch_channel(channel.0)?;
-        self.init_gain(channel.0, u32::from_le_bytes(eeprom.lna_gain()))?;
+        // For the MCU a wide channel has the number of its middle.
+        let middle = if is_5ghz { channel.0 + 2 } else { channel.0 };
+        self.switch_channel(middle, is_5ghz)?;
+        self.init_gain(middle, u32::from_le_bytes(eeprom.lna_gain()))?;
         // LDPC, for receiving.
         self.set(rxo(13), 1 << 10)?;
 
@@ -63,7 +73,7 @@ impl<U: Usb> Chip<U> {
         if eeprom.calibrates_resistor() {
             self.calibrate(Calibration::R, 0)?;
         }
-        self.calibrate(Calibration::RxDcOffset, channel.0.into())?;
+        self.calibrate(Calibration::RxDcOffset, middle.into())?;
         self.calibrate(Calibration::Rc, 0)?;
         self.write(agc(61), 0xff64_a4e2)?;
         self.write(agc(7), 0x0808_1010)?;
@@ -144,10 +154,13 @@ impl<U: Usb> Chip<U> {
         self.write(TX1_RF_GAIN_CORR, gain[1])?;
         self.write(TX_ALC_CFG_4, alc_4)?;
 
-        // How long the chip gives them to come up.
-        let delays = match external_pa {
-            true => [0x0010_1101, 0x0001_1414],
-            false => [0x0010_1001, 0x0002_1414],
+        // How long the chip gives them to come up. The first of these goes by
+        // the width, too.
+        let delays = match (is_5ghz(channel), external_pa) {
+            (false, true) => [0x0010_1101, 0x0001_1414],
+            (true, true) => [0x000b_0c01, 0x0001_1414],
+            (false, false) => [0x0010_1001, 0x0002_1414],
+            (true, false) => [0x000b_0b01, 0x0002_1414],
         };
         self.write(TX_SW_CFG0, delays[0])?;
         self.write(TX_SW_CFG1, delays[1])?;
@@ -186,7 +199,8 @@ impl<U: Usb> Chip<U> {
         let (settings, less) = match (external_lna, is_5ghz) {
             (true, false) => (0x0f36_00f8, 10),
             (true, true) => (0x1836_00f8, 10),
-            (false, _) => (0x1836_00f8, 14),
+            (false, false) => (0x1836_00f8, 14),
+            (false, true) => (0x1e42_00f8, 14),
         };
         for (i, gain) in (0..).zip(gain) {
             let gain = gain.wrapping_sub(less) << AGC_GAIN.trailing_zeros() & AGC_GAIN;

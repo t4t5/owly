@@ -32,6 +32,7 @@ const XTAL_TRIM_1: usize = 0x3a;
 const XTAL_TRIM_2: usize = 0x9e;
 /// The amplifier for received signals: 2.4 GHz, then three parts of 5 GHz.
 const LNA_GAIN: [usize; 4] = [0x44, 0x45, 0x49, 0x4d];
+const TX_POWER_BW40_5G: usize = 0x51;
 const TX_POWER_EXT_PA_5G: usize = 0x54;
 const TX_POWER_CCK: usize = 0xa0;
 const TX_POWER_HT: usize = 0xa6;
@@ -55,6 +56,8 @@ struct Layout {
     ofdm: usize,
     /// The same for VHT MCS 8 and 9. Only 5 GHz has them.
     vht: Option<usize>,
+    /// What a width of 40 MHz adds to all rates, where the radio has it.
+    wide: Option<usize>,
     rssi_offset: usize,
     high_gain: usize,
 }
@@ -69,6 +72,7 @@ const CHANNEL_6: Layout = Layout {
     target_power: 0xf7,
     ofdm: 0xa2,
     vht: None,
+    wide: None,
     rssi_offset: 0x46,
     high_gain: 0xf9,
 };
@@ -84,6 +88,7 @@ const CHANNEL_44: Layout = Layout {
     target_power: 0xf8,
     ofdm: 0xb2,
     vht: Some(0xbf),
+    wide: Some(TX_POWER_BW40_5G),
     rssi_offset: 0x4a,
     high_gain: 0xfb,
 };
@@ -205,9 +210,10 @@ impl Eeprom {
 
         // In half decibels, for one chain of two.
         let limit = i32::from(max_dbm) * 2 - 6;
+        let wide = layout.wide.map_or(0, |at| delta(self.0[at]));
         let mut rates = [0; 30];
         for (rates, power) in rates.chunks_mut(2).zip(self.rate_powers(layout)) {
-            rates.fill(i32::from((power + target) as i8).min(limit));
+            rates.fill(i32::from((power + target + wide) as i8).min(limit));
         }
 
         // The rate with the least power sets the chains' own, and the others

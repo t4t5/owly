@@ -22,12 +22,11 @@ const START_TIME: Duration = ms(5000);
 const STOP_TIME: Duration = ms(300);
 
 /// How many transfers wait for frames, each for one. The fastest a peer sends
-/// is 65 Mbit/s, one stream being all that owly announces: in 20 ms, which
-/// the thread may well be held up, that's 108 frames of 1500 bytes. The
-/// kernel's driver has as many transfers waiting. On a busy machine a thread
-/// can wait for much longer, and what the chip's own buffers don't hold then
-/// is for the peer to send again.
-const RX_TRANSFERS: usize = 128;
+/// is 150 Mbit/s, one stream being all that owly announces: in 20 ms, which
+/// the thread may well be held up, that's 250 frames of 1500 bytes. On a busy
+/// machine a thread can wait for much longer, and what the chip's own buffers
+/// don't hold then is for the peer to send again.
+const RX_TRANSFERS: usize = 256;
 /// Room for the longest frame the chip takes, 3840 bytes, and what comes
 /// around it. A multiple of the size of any USB packet.
 const RX_BYTES: usize = 4096;

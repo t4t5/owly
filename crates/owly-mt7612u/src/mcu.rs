@@ -187,15 +187,16 @@ impl<U: Usb> Chip<U> {
         )
     }
 
-    /// Tunes to a 20 MHz channel with both chains, as the kernel does: once
-    /// without the byte that places it in a wider one, and once with it.
-    pub fn switch_channel(&mut self, channel: u8) -> Result<(), Error> {
-        self.ask(SWITCH_CHANNEL_OP, words(u32::from(channel), 0x0202))?;
+    /// Tunes to a channel with both chains, 20 MHz or, if it's `wide`, 40 MHz
+    /// with `channel` in its middle. As the kernel does: once without the byte
+    /// for the part of it that comes first, and once with it.
+    pub fn switch_channel(&mut self, channel: u8, wide: bool) -> Result<(), Error> {
+        let wide = u32::from(wide);
+        let channel = wide << 16 | u32::from(channel);
+        self.ask(SWITCH_CHANNEL_OP, words(channel, 0x0202))?;
         self.usb.sleep(ms(5));
-        self.ask(
-            SWITCH_CHANNEL_OP,
-            words(u32::from(channel), 0xe0 << 16 | 0x0202),
-        )
+        let first = 0xe0 + wide;
+        self.ask(SWITCH_CHANNEL_OP, words(channel, first << 16 | 0x0202))
     }
 
     pub fn init_gain(&mut self, channel: u8, gain: u32) -> Result<(), Error> {

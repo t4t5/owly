@@ -130,6 +130,9 @@ pub fn find() -> Result<Vec<nusb::DeviceInfo>, Error> {
 #[non_exhaustive]
 pub struct Options {
     /// The channel to stay on, one of AWDL's social channels: 6, 44 or 149.
+    /// On 44 and 149 the radio hears the 20 MHz above as well: owly-awdl
+    /// announces that a node takes 40 MHz, and iPhones then use it. It sends
+    /// 20 MHz wide itself.
     pub channel: Channel,
     /// The node's address (AWDL-2). The chip acknowledges what is sent to it.
     pub addr: MacAddr,
