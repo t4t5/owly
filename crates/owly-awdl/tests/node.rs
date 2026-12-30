@@ -545,3 +545,104 @@ fn block_ack_sessions_are_accepted_only_when_asked_to() {
         assert_eq!(answered, accept);
     }
 }
+
+/// The node of [`block_ack_sessions_are_accepted_only_when_asked_to`] with
+/// the phone's session for TID 0 from frame 100 on, and the time.
+fn in_a_session() -> (Node, Time) {
+    let mut cfg = node(6, Presence::Fixed).config().clone();
+    cfg.accept_addba = true;
+    let mut n = Node::new(cfg, START);
+    let now = meet(&mut n, &seq(PHONE_SEQ)).plus(200_000);
+    let mut req = Vec::new();
+    frame::put_header(&mut req, frame::fc::ACTION, US, PHONE, 3);
+    req.extend_from_slice(&[3, 0, 9, 0x02, 0x10, 0, 0, 0x40, 0x06]);
+    feed(&mut n, now, &req);
+    (n, now)
+}
+
+/// A QoS data frame from the phone, whose packet is its sequence number.
+fn numbered(seq: u16, tid: u8) -> Vec<u8> {
+    let mut f = frame::data_frame(PHONE, US, seq, 0, &seq.to_be_bytes());
+    f[0] |= 0x80;
+    f.splice(frame::HEADER_LEN..frame::HEADER_LEN, [tid, 0]);
+    f
+}
+
+fn delivered(actions: &[Action]) -> Vec<u16> {
+    let packets = actions.iter().filter_map(|a| match a {
+        Action::Deliver(p) => Some(u16::from_be_bytes([p.data[0], p.data[1]])),
+        _ => None,
+    });
+    packets.collect()
+}
+
+// spec: OWLY-3
+#[test]
+fn a_sessions_frames_reach_the_stack_in_order() {
+    let (mut n, now) = in_a_session();
+    let mut got = |seq, tid| delivered(&feed(&mut n, now, &numbered(seq, tid)));
+    assert_eq!(got(100, 0), [100]);
+    assert_eq!(got(102, 0), []);
+    // Another TID has no session.
+    assert_eq!(got(7, 5), [7]);
+    assert_eq!(got(103, 0), []);
+    assert_eq!(got(102, 0), []);
+    assert_eq!(got(101, 0), [101, 102, 103]);
+    assert_eq!(got(101, 0), []);
+    let s = n.stats();
+    assert_eq!((s.rx_early, s.rx_repeated, s.rx_gaps), (2, 2, 0));
+    assert_eq!(s.delivered, 5);
+}
+
+// spec: OWLY-3
+#[test]
+fn a_missing_frame_holds_up_the_rest_for_a_tenth_of_a_second() {
+    let (mut n, now) = in_a_session();
+    feed(&mut n, now, &numbered(101, 0));
+    let mut at = now;
+    let late = loop {
+        let actions = tick(&mut n, at);
+        let packets = delivered(&actions);
+        if !packets.is_empty() {
+            break packets;
+        }
+        let Some(Action::ArmTimer(next)) = actions.last() else {
+            panic!("no timer");
+        };
+        at = *next;
+    };
+    assert_eq!((late, at), (vec![101], now.plus(100_000)));
+    assert_eq!(n.stats().rx_gaps, 1);
+    assert_eq!(delivered(&feed(&mut n, at, &numbered(102, 0))), [102]);
+}
+
+// spec: OWLY-3
+#[test]
+fn a_session_lets_go_when_the_phone_says_so() {
+    // A Block Ack Request from frame 102 on.
+    let (mut n, now) = in_a_session();
+    feed(&mut n, now, &numbered(101, 0));
+    let mut bar = vec![0x84, 0, 0, 0];
+    bar.extend_from_slice(&US.0);
+    bar.extend_from_slice(&PHONE.0);
+    bar.extend_from_slice(&[0x04, 0, 0x60, 0x06]);
+    assert_eq!(delivered(&feed(&mut n, now, &bar)), [101]);
+    assert_eq!(delivered(&feed(&mut n, now, &numbered(102, 0))), [102]);
+
+    // The end of the session: what follows isn't put in order.
+    feed(&mut n, now, &numbered(104, 0));
+    let mut delba = Vec::new();
+    frame::put_header(&mut delba, frame::fc::ACTION, US, PHONE, 4);
+    delba.extend_from_slice(&[3, 2, 0, 0x08, 37, 0]);
+    assert_eq!(delivered(&feed(&mut n, now, &delba)), [104]);
+    assert_eq!(delivered(&feed(&mut n, now, &numbered(106, 0))), [106]);
+
+    // A new one in place of the old.
+    let (mut n, now) = in_a_session();
+    feed(&mut n, now, &numbered(101, 0));
+    let mut req = Vec::new();
+    frame::put_header(&mut req, frame::fc::ACTION, US, PHONE, 5);
+    req.extend_from_slice(&[3, 0, 9, 0x02, 0x10, 0, 0, 0x00, 0x20]);
+    assert_eq!(delivered(&feed(&mut n, now, &req)), [101]);
+    assert_eq!(delivered(&feed(&mut n, now, &numbered(512, 0))), [512]);
+}

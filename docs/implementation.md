@@ -34,6 +34,13 @@ Accepting Block Ack (AWDL-15) only helps where the hardware answers A-MPDUs itse
 
 **OWLY-2** (SHOULD) A node SHOULD send each valid peer an ICMPv6 echo request, link-local to link-local, every 3 s, which makes Apple peers learn its neighbor entry. Its replies need not reach the IP stack.
 
+**OWLY-3** (receiver, SHOULD) In an A-MPDU, a frame the radio missed comes again behind frames that were sent after it. mac80211 puts a station's frames back in order, but a monitor gets them as they arrive, and TCP takes every gap for a loss. So a node that accepts a Block Ack session (AWDL-15) SHOULD put the session's frames back in order, per peer and TID, from the request's starting sequence number on, and drop those that have come before. A frame behind a gap waits until
+
+- the gap fills,
+- a frame past the window arrives, which moves the window,
+- a Block Ack Request says that the peer won't send the missing frames again, or
+- 100 ms have passed, as in mac80211.
+
 - **Finding a receiving iPhone (DISC-5):** an iPhone's mDNS doesn't reach a Linux node's `awdl0`, so Owly's sender also tries `/Discover` at each AWDL peer while it advertises over BLE, and keeps trying until the phone wakes. `owly browse` does the same when owlyd has the radio up.
 - **Early SYNs (AWDL-18):** `owly-awdl` hands packets to the kernel's IP stack, whose SYN-ACK would wait on neighbor discovery, which AWDL doesn't carry. So it holds the SYN until the peer's neighbor entry exists.
 - **MAC address (AWDL-2):** if udev or NetworkManager rewrites `awdl0`'s MAC address, peers connect to an address the interface doesn't have. `owly-radio` pins it for the session.

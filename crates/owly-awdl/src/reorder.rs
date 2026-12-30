@@ -1,0 +1,311 @@
+//! Puts the frames of a peer's Block Ack session back in order (OWLY-3).
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use crate::{Ipv6Packet, Time};
+
+/// How long a frame waits for the ones before it, as in mac80211.
+pub(crate) const PATIENCE_US: u64 = 100_000;
+/// Sequence numbers have 12 bits.
+const NUMBERS: u16 = 0x1000;
+/// One this far ahead or more is behind.
+const HALF: usize = 0x800;
+
+/// One session: a peer's frames with one TID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reorder {
+    /// The sequence number to hand on next.
+    next: u16,
+    /// How many sequence numbers from there on the peer may use.
+    window: usize,
+    /// Whether the peer has sent a frame of the session yet.
+    started: bool,
+    /// What came early, from `next` on, each frame as the packets in it and
+    /// when it came. The first is a gap.
+    early: VecDeque<Option<(Vec<Ipv6Packet>, Time)>>,
+}
+
+/// What became of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Taken {
+    /// Handed on, along with those that waited for it.
+    InOrder,
+    /// Waits for the ones before it.
+    Early,
+    /// Dropped: it has been here before, or its turn is over.
+    Again,
+}
+
+impl Reorder {
+    /// A session as it was agreed: the first sequence number in it, and the
+    /// size of its window.
+    pub fn new(start: u16, window: u16) -> Reorder {
+        Reorder {
+            next: start % NUMBERS,
+            window: window.into(),
+            started: false,
+            early: VecDeque::new(),
+        }
+    }
+
+    /// Takes a frame, and adds the packets whose turn it is to `out`.
+    pub fn receive(
+        &mut self,
+        seq: u16,
+        packets: Vec<Ipv6Packet>,
+        now: Time,
+        out: &mut Vec<Ipv6Packet>,
+    ) -> Taken {
+        let ahead = self.ahead(seq);
+        if ahead >= HALF {
+            if !self.started {
+                // Sent before the session began.
+                out.extend(packets);
+                return Taken::InOrder;
+            }
+            if usize::from(NUMBERS) - ahead <= self.window {
+                return Taken::Again;
+            }
+            // Further back than a peer can repeat a frame: it has begun to
+            // count anew.
+            self.end(out);
+            self.next = seq;
+        }
+        self.started = true;
+        // A frame past the window becomes the last one in it.
+        self.advance((self.ahead(seq) + 1).saturating_sub(self.window), out);
+        let place = self.ahead(seq);
+        if self.early.len() <= place {
+            self.early.resize(place + 1, None);
+        }
+        if self.early[place].is_some() {
+            return Taken::Again;
+        }
+        self.early[place] = Some((packets, now));
+        self.advance(0, out);
+        if place == 0 {
+            Taken::InOrder
+        } else {
+            Taken::Early
+        }
+    }
+
+    /// The peer won't send anything before `start` again.
+    pub fn skip_to(&mut self, start: u16, out: &mut Vec<Ipv6Packet>) {
+        let ahead = self.ahead(start);
+        if ahead < HALF {
+            self.advance(ahead, out);
+        }
+    }
+
+    /// Hands on what has waited long enough, whatever is missing before it.
+    /// Returns whether anything had.
+    pub fn expire(&mut self, now: Time, out: &mut Vec<Ipv6Packet>) -> bool {
+        let late =
+            |f: &Option<(_, Time)>| matches!(f, Some((_, at)) if now.since(*at) >= PATIENCE_US);
+        let Some(last) = self.early.iter().rposition(late) else {
+            return false;
+        };
+        self.advance(last + 1, out);
+        true
+    }
+
+    /// Hands on all that waits, since the session is over.
+    pub fn end(&mut self, out: &mut Vec<Ipv6Packet>) {
+        self.advance(self.early.len(), out);
+    }
+
+    /// When to call [`Reorder::expire`], if anything waits.
+    pub fn due(&self) -> Option<Time> {
+        let came = self.early.iter().flatten().map(|(_, at)| *at).min()?;
+        Some(came.plus(PATIENCE_US))
+    }
+
+    /// How many sequence numbers `seq` is ahead of the next one, up to 4095
+    /// for the one before it.
+    fn ahead(&self, seq: u16) -> usize {
+        (seq.wrapping_sub(self.next) % NUMBERS).into()
+    }
+
+    /// Moves on by `count` sequence numbers, and by those after them that
+    /// are there.
+    fn advance(&mut self, count: usize, out: &mut Vec<Ipv6Packet>) {
+        let mut left = count;
+        while left > 0 || matches!(self.early.front(), Some(Some(_))) {
+            if let Some(Some((packets, _))) = self.early.pop_front() {
+                out.extend(packets);
+            }
+            self.next = (self.next + 1) % NUMBERS;
+            left = left.saturating_sub(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+    use crate::MacAddr;
+
+    const T: Time = Time(5_000_000);
+
+    /// A frame's packets: one, that carries a number.
+    fn packets(n: u16) -> Vec<Ipv6Packet> {
+        vec![Ipv6Packet {
+            dst: MacAddr([2, 0, 0, 0, 0, 1]),
+            src: MacAddr([2, 0, 0, 0, 0, 2]),
+            data: n.to_be_bytes().to_vec(),
+        }]
+    }
+
+    fn numbers(out: &mut Vec<Ipv6Packet>) -> Vec<u16> {
+        out.drain(..)
+            .map(|p| u16::from_be_bytes([p.data[0], p.data[1]]))
+            .collect()
+    }
+
+    /// The frame with sequence number `seq` comes, a microsecond after the
+    /// start for each.
+    fn take(r: &mut Reorder, seq: u16) -> (Taken, Vec<u16>) {
+        let mut out = Vec::new();
+        let taken = r.receive(seq, packets(seq), T.plus(seq.into()), &mut out);
+        (taken, numbers(&mut out))
+    }
+
+    // spec: OWLY-3
+    #[test]
+    fn what_comes_after_a_gap_waits_for_it() {
+        let mut r = Reorder::new(100, 64);
+        assert_eq!(take(&mut r, 100), (Taken::InOrder, vec![100]));
+        assert_eq!(take(&mut r, 102), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 105), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 103), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 101), (Taken::InOrder, vec![101, 102, 103]));
+        assert_eq!(take(&mut r, 104), (Taken::InOrder, vec![104, 105]));
+        assert_eq!(r.due(), None);
+        // And what comes again is dropped, handed on or not.
+        assert_eq!(take(&mut r, 105), (Taken::Again, vec![]));
+        assert_eq!(take(&mut r, 107), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 107), (Taken::Again, vec![]));
+        assert_eq!(take(&mut r, 106), (Taken::InOrder, vec![106, 107]));
+    }
+
+    // spec: OWLY-3
+    #[test]
+    fn a_frame_past_the_window_moves_it() {
+        let mut r = Reorder::new(0, 4);
+        assert_eq!(take(&mut r, 1), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 3), (Taken::Early, vec![]));
+        // The window is now 1 to 4, which are there but for 2.
+        assert_eq!(take(&mut r, 4), (Taken::Early, vec![1]));
+        assert_eq!(take(&mut r, 0), (Taken::Again, vec![]));
+        assert_eq!(take(&mut r, 2), (Taken::InOrder, vec![2, 3, 4]));
+        // Far past it, all that waited goes on.
+        assert_eq!(take(&mut r, 6), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 1000), (Taken::Early, vec![6]));
+        assert_eq!(take(&mut r, 997), (Taken::InOrder, vec![997]));
+    }
+
+    // spec: OWLY-3
+    #[test]
+    fn a_block_ack_request_ends_the_wait() {
+        let mut r = Reorder::new(10, 64);
+        for seq in [11, 13, 15, 16] {
+            take(&mut r, seq);
+        }
+        let mut out = Vec::new();
+        r.skip_to(14, &mut out);
+        assert_eq!(numbers(&mut out), [11, 13]);
+        r.skip_to(12, &mut out);
+        assert_eq!(numbers(&mut out), []);
+        r.skip_to(15, &mut out);
+        assert_eq!(numbers(&mut out), [15, 16]);
+        assert_eq!(take(&mut r, 17), (Taken::InOrder, vec![17]));
+    }
+
+    // spec: OWLY-3
+    #[test]
+    fn nothing_waits_for_longer_than_a_tenth_of_a_second() {
+        let mut r = Reorder::new(0, 64);
+        for seq in [1, 5, 3] {
+            take(&mut r, seq);
+        }
+        let mut out = Vec::new();
+        assert_eq!(r.due(), Some(T.plus(100_001)));
+        assert!(!r.expire(T.plus(100_000), &mut out));
+        assert!(r.expire(T.plus(100_001), &mut out));
+        assert_eq!(numbers(&mut out), [1]);
+        // 3 came last, but 5 can't go before it.
+        assert_eq!(r.due(), Some(T.plus(100_003)));
+        assert!(r.expire(T.plus(100_005), &mut out));
+        assert_eq!(numbers(&mut out), [3, 5]);
+        assert_eq!(r.due(), None);
+        assert_eq!(take(&mut r, 4), (Taken::Again, vec![]));
+        assert_eq!(take(&mut r, 6), (Taken::InOrder, vec![6]));
+    }
+
+    #[test]
+    fn frames_from_before_the_session_go_on() {
+        let mut r = Reorder::new(2, 64);
+        assert_eq!(take(&mut r, 1), (Taken::InOrder, vec![1]));
+        assert_eq!(take(&mut r, 3000), (Taken::InOrder, vec![3000]));
+        assert_eq!(take(&mut r, 3), (Taken::Early, vec![]));
+        // Not after it has begun.
+        assert_eq!(take(&mut r, 1), (Taken::Again, vec![]));
+        assert_eq!(take(&mut r, 2), (Taken::InOrder, vec![2, 3]));
+    }
+
+    #[test]
+    fn a_peer_that_counts_anew_is_followed() {
+        let mut r = Reorder::new(1000, 64);
+        take(&mut r, 1000);
+        take(&mut r, 1002);
+        assert_eq!(take(&mut r, 1001 - 64), (Taken::Again, vec![]));
+        assert_eq!(take(&mut r, 1001 - 65), (Taken::InOrder, vec![1002, 936]));
+        assert_eq!(take(&mut r, 937), (Taken::InOrder, vec![937]));
+    }
+
+    /// A sender with a window of 64 whose radio loses every third frame, over
+    /// twice around the sequence numbers. It repeats what was lost, in bursts
+    /// that begin with it, and gives up on some frames, which it says.
+    #[test]
+    fn a_lossy_sender_comes_out_in_order() {
+        let mut state = 1u32;
+        let mut chance = move |one_in: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16).is_multiple_of(one_in)
+        };
+        let start = 4000u32;
+        let mut r = Reorder::new(start as u16, 64);
+        let mut out = Vec::new();
+        let mut given_up = Vec::new();
+        let mut missing: Vec<u32> = Vec::new();
+        let (mut next, end) = (start, start + 10_000);
+        while next < end || !missing.is_empty() {
+            let first = missing.first().copied().unwrap_or(next);
+            let new = next..end.min(first + 64);
+            next = new.end;
+            let burst: Vec<u32> = missing.drain(..).chain(new).collect();
+            for n in burst {
+                if chance(3) {
+                    missing.push(n);
+                } else {
+                    r.receive(n as u16 % NUMBERS, packets(n as u16), T, &mut out);
+                }
+            }
+            if chance(20) && !missing.is_empty() {
+                given_up.push(missing.remove(0) as u16);
+                let from = missing.first().copied().unwrap_or(next);
+                r.skip_to(from as u16 % NUMBERS, &mut out);
+            }
+        }
+        assert!(given_up.len() > 10);
+        let all = (start..end).map(|n| n as u16);
+        let rest: Vec<u16> = all.filter(|n| !given_up.contains(n)).collect();
+        assert_eq!(numbers(&mut out), rest);
+        assert_eq!(r.due(), None);
+    }
+}

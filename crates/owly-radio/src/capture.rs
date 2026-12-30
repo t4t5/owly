@@ -67,7 +67,7 @@ impl Filter {
                 blank_tlvs(&mut out);
                 Some(out)
             }
-            Received::AddBaRequest { header, .. }
+            Received::AddBaRequest { header, .. } | Received::DelBa { header, .. }
                 if self.listed(header.src) || self.listed(header.dst) =>
             {
                 Some(out)
@@ -76,6 +76,7 @@ impl Filter {
                 header,
                 amsdu,
                 body,
+                ..
             } if self.kept(header.src) => {
                 let msdus = frame::msdus(&header, amsdu, body).ok()?;
                 for m in msdus {
@@ -85,7 +86,8 @@ impl Filter {
                 Some(out)
             }
             Received::Other => {
-                // The rest of Block Ack's action frames: responses, DELBA.
+                // The rest of Block Ack's action frames: responses, and DELBA
+                // from the side that took the data.
                 let h = frame::parse_header(bytes)?;
                 let body = bytes.get(frame::HEADER_LEN..)?;
                 let ba = h.fc & fc::TYPE_SUBTYPE == fc::ACTION && body.first() == Some(&3);

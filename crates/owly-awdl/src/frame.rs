@@ -1,5 +1,5 @@
 //! 802.11 framing: the MAC header, AWDL action frames (AWDL-3), data frames
-//! and A-MSDUs (AWDL-13, AWDL-14), and Block Ack session setup (AWDL-15).
+//! and A-MSDUs (AWDL-13, AWDL-14), and Block Ack sessions (AWDL-15).
 //!
 //! Frames here start at the 802.11 MAC header and carry no FCS: the radio
 //! adds it, and the host strips it (and any radiotap or similar header)
@@ -41,6 +41,7 @@ pub mod fc {
     pub const TYPE: u16 = 0x000c;
     pub const TYPE_MANAGEMENT: u16 = 0x0000;
     pub const TYPE_DATA: u16 = 0x0008;
+    pub const BLOCK_ACK_REQUEST: u16 = 0x0084;
     pub const TO_DS: u16 = 0x0100;
     pub const FROM_DS: u16 = 0x0200;
     pub const MORE_FRAGMENTS: u16 = 0x0400;
@@ -64,10 +65,17 @@ const CATEGORY_VENDOR: u8 = 127;
 const AWDL_TYPE: u8 = 8;
 /// AWDL 1.0, major in the high nibble: what the action header carries.
 const AWDL_VERSION_COMPAT: u8 = 0x10;
-/// The Block Ack action category, and its ADDBA request and response.
+/// The Block Ack action category, with its ADDBA request and response, and
+/// DELBA.
 const CATEGORY_BLOCK_ACK: u8 = 3;
 const ADDBA_REQUEST: u8 = 0;
 const ADDBA_RESPONSE: u8 = 1;
+const DELBA: u8 = 2;
+/// DELBA's initiator bit: from the side that sends the session's data.
+const DELBA_INITIATOR: u16 = 0x0800;
+/// The bit of a Block Ack Request about several TIDs, which has another
+/// layout.
+const BAR_MULTI_TID: u16 = 0x0002;
 
 /// The SNAP header AWDL data frames carry (AWDL-13).
 const LLC_SNAP: [u8; 8] = [0xaa, 0xaa, 0x03, OUI[0], OUI[1], OUI[2], 0x08, 0x00];
@@ -110,12 +118,27 @@ pub enum Received<'a> {
     AddBaRequest {
         header: Header,
         token: u8,
+        /// See [`block_ack_tid`] and [`block_ack_window`].
         params: u16,
         timeout: u16,
+        /// The sequence number of the session's first frame.
+        start: u16,
+    },
+    /// The end of a Block Ack session, from the side that sent the data.
+    DelBa { header: Header, tid: u8 },
+    /// A Block Ack Request: `src` won't send `dst` any frame with this TID
+    /// from before `start` again.
+    BlockAckRequest {
+        dst: MacAddr,
+        src: MacAddr,
+        tid: u8,
+        start: u16,
     },
     /// An AWDL data frame: one MSDU, or an A-MSDU.
     Data {
         header: Header,
+        /// From the QoS control field, which only QoS data has.
+        tid: Option<u8>,
         amsdu: bool,
         body: &'a [u8],
     },
@@ -141,7 +164,11 @@ pub fn parse(bytes: &[u8]) -> Result<Received<'_>, Error> {
     // Control frames (ACK, RTS, CTS, Block Ack) and extension frames have
     // no three-address header, and a monitor hears plenty of them: they're
     // not AWDL, not malformed.
-    let t = b.le16(0)? & fc::TYPE;
+    let fc = b.le16(0)?;
+    if fc & fc::TYPE_SUBTYPE == fc::BLOCK_ACK_REQUEST {
+        return Ok(block_ack_request(b).unwrap_or(Received::Other));
+    }
+    let t = fc & fc::TYPE;
     if t != fc::TYPE_MANAGEMENT && t != fc::TYPE_DATA {
         return Ok(Received::Other);
     }
@@ -164,12 +191,14 @@ pub fn parse(bytes: &[u8]) -> Result<Received<'_>, Error> {
                 let qos = Bytes(body).le16(0)?;
                 Ok(Received::Data {
                     header,
+                    tid: Some(qos as u8 & 0x0f),
                     amsdu: qos & 0x0080 != 0,
                     body: &body[2..],
                 })
             } else {
                 Ok(Received::Data {
                     header,
+                    tid: None,
                     amsdu: false,
                     body,
                 })
@@ -177,6 +206,19 @@ pub fn parse(bytes: &[u8]) -> Result<Received<'_>, Error> {
         }
         _ => Ok(Received::Other),
     }
+}
+
+fn block_ack_request(b: Bytes) -> Result<Received<'static>, Error> {
+    let control = b.le16(16)?;
+    if control & BAR_MULTI_TID != 0 {
+        return Ok(Received::Other);
+    }
+    Ok(Received::BlockAckRequest {
+        dst: b.mac(4)?,
+        src: b.mac(10)?,
+        tid: (control >> 12) as u8,
+        start: b.le16(18)? >> 4,
+    })
 }
 
 fn action(header: Header, body: &[u8]) -> Result<Received<'_>, Error> {
@@ -190,7 +232,15 @@ fn action(header: Header, body: &[u8]) -> Result<Received<'_>, Error> {
             token: b.u8(2)?,
             params: b.le16(3)?,
             timeout: b.le16(5)?,
+            start: b.le16(7)? >> 4,
         });
+    }
+    if b.u8(0)? == CATEGORY_BLOCK_ACK && b.u8(1)? == DELBA {
+        let params = b.le16(2)?;
+        if params & DELBA_INITIATOR != 0 {
+            let tid = (params >> 12) as u8;
+            return Ok(Received::DelBa { header, tid });
+        }
     }
     if body.len() < ACTION_HEADER_LEN
         || body[0] != CATEGORY_VENDOR
@@ -347,6 +397,20 @@ pub fn amsdu_frame(
     out
 }
 
+/// The TID in the parameters of an ADDBA request.
+pub fn block_ack_tid(params: u16) -> u8 {
+    (params >> 2) as u8 & 0x0f
+}
+
+/// The window [`addba_response`] agrees to for the one in an ADDBA request's
+/// parameters: at most 64 frames.
+pub fn block_ack_window(params: u16) -> u16 {
+    match params >> 6 {
+        0 => 64,
+        asked => asked.min(64),
+    }
+}
+
 /// AWDL-15: an ADDBA response accepting a request, as legacy patch
 /// `owl-10` answers it: immediate Block Ack, the requested TID, no A-MSDU
 /// inside A-MPDUs, a window of at most 64.
@@ -358,11 +422,7 @@ pub fn addba_response(
     requested: u16,
     timeout: u16,
 ) -> Vec<u8> {
-    let mut window = (requested >> 6) & 0x3ff;
-    if window == 0 || window > 64 {
-        window = 64;
-    }
-    let params = (requested & 0x003c) | 0x0002 | (window << 6);
+    let params = (requested & 0x003c) | 0x0002 | (block_ack_window(requested) << 6);
     let mut out = Vec::with_capacity(HEADER_LEN + 9);
     put_header(&mut out, fc::ACTION, dst, src, seq);
     out.u8(CATEGORY_BLOCK_ACK);
@@ -403,6 +463,7 @@ mod tests {
             header,
             amsdu,
             body,
+            ..
         } = parse(&frame).unwrap()
         else {
             panic!("not data");
@@ -467,6 +528,7 @@ mod tests {
             header,
             amsdu,
             body,
+            ..
         } = parse(&frame).unwrap()
         else {
             panic!("not data");
@@ -483,6 +545,7 @@ mod tests {
             header,
             amsdu,
             body,
+            ..
         } = parse(&frame).unwrap()
         else {
             panic!("not data");
@@ -493,6 +556,7 @@ mod tests {
             header,
             amsdu,
             body,
+            ..
         } = parse(&ok).unwrap()
         else {
             panic!("not data");
@@ -508,6 +572,7 @@ mod tests {
             header,
             amsdu,
             body,
+            ..
         } = parse(&short).unwrap()
         else {
             panic!("not data");
@@ -553,26 +618,92 @@ mod tests {
     fn addba_requests_are_answered_with_success() {
         let mut req = Vec::new();
         put_header(&mut req, fc::ACTION, A, B, 3);
-        // Dialog 9, TID 5, window 256 (capped to 64), timeout 0.
+        // Dialog 9, TID 5, window 256 (capped to 64), timeout 0, from frame
+        // 0x123 on.
         req.extend_from_slice(&[3, 0, 9]);
         let params: u16 = (256 << 6) | (5 << 2) | 0x0003;
         req.extend_from_slice(&params.to_le_bytes());
-        req.extend_from_slice(&[0, 0, 0, 0]);
+        req.extend_from_slice(&[0, 0, 0x30, 0x12]);
         let Received::AddBaRequest {
             header,
             token,
             params,
             timeout,
+            start,
         } = parse(&req).unwrap()
         else {
             panic!("not ADDBA");
         };
         assert_eq!((header.src, token, timeout), (B, 9, 0));
+        assert_eq!((block_ack_tid(params), start), (5, 0x123));
+        for (asked, agreed) in [(0, 64), (1, 1), (64, 64), (65, 64), (0x3ff, 64)] {
+            assert_eq!(block_ack_window(asked << 6), agreed);
+        }
         let resp = addba_response(A, B, 4, token, params, timeout);
         let body = &resp[HEADER_LEN..];
         assert_eq!(&body[..5], &[3, 1, 9, 0, 0]);
         let p = u16::from_le_bytes([body[5], body[6]]);
         assert_eq!(((p >> 2) & 0xf, p & 0x3, p >> 6), (5, 0x2, 64));
         assert_eq!(&resp[4..10], &B.0);
+    }
+
+    #[test]
+    fn a_sessions_end_and_its_requests_are_read() {
+        let delba = |params: u16| {
+            let mut f = Vec::new();
+            put_header(&mut f, fc::ACTION, A, B, 3);
+            f.extend_from_slice(&[3, 2]);
+            f.extend_from_slice(&params.to_le_bytes());
+            f.extend_from_slice(&[37, 0]);
+            f
+        };
+        let f = delba(6 << 12 | 0x0800);
+        let header = parse_header(&f).unwrap();
+        assert_eq!(parse(&f), Ok(Received::DelBa { header, tid: 6 }));
+        // From the side that took the data: about a session of ours, and we
+        // begin none.
+        assert_eq!(parse(&delba(6 << 12)), Ok(Received::Other));
+
+        // As an iPhone sent it, but for the addresses: frame control,
+        // duration, receiver, sender, control, start.
+        let mut bar = vec![0x84, 0, 0x94, 0];
+        bar.extend_from_slice(&A.0);
+        bar.extend_from_slice(&B.0);
+        bar.extend_from_slice(&[0x04, 0x60, 0x00, 0xee]);
+        let request = Received::BlockAckRequest {
+            dst: A,
+            src: B,
+            tid: 6,
+            start: 0xee0,
+        };
+        assert_eq!(parse(&bar), Ok(request));
+        for len in 2..bar.len() {
+            assert_eq!(parse(&bar[..len]), Ok(Received::Other));
+        }
+        bar[16] |= 0x02; // about several TIDs
+        assert_eq!(parse(&bar), Ok(Received::Other));
+    }
+
+    #[test]
+    fn only_qos_data_has_a_tid() {
+        let mut frame = amsdu_frame(B, A, 1, 10, &[&[0x60]]);
+        frame[HEADER_LEN] |= 0x05;
+        assert!(matches!(
+            parse(&frame),
+            Ok(Received::Data {
+                tid: Some(5),
+                amsdu: true,
+                ..
+            })
+        ));
+        let frame = data_frame(B, A, 1, 10, &[0x60]);
+        assert!(matches!(
+            parse(&frame),
+            Ok(Received::Data {
+                tid: None,
+                amsdu: false,
+                ..
+            })
+        ));
     }
 }

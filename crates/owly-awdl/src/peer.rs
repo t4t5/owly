@@ -1,9 +1,11 @@
 //! The peer table's entries: what each AWDL peer has said about itself.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 
 use crate::channel::Sequence;
 use crate::election::Election;
+use crate::reorder::Reorder;
 use crate::tlv::{Advert, HtCapabilities};
 use crate::{MacAddr, Time};
 
@@ -34,6 +36,8 @@ pub struct Peer {
     /// It has sent a MIF and announced its version and device class: only
     /// then is it a peer to talk to (AWDL-17).
     pub valid: bool,
+    /// Its Block Ack sessions, by TID (OWLY-3).
+    pub(crate) sessions: BTreeMap<u8, Reorder>,
 }
 
 /// What a host is told about a peer that has turned valid.
@@ -62,6 +66,7 @@ impl Peer {
             mif: false,
             v2: false,
             valid: false,
+            sessions: BTreeMap::new(),
         }
     }
 

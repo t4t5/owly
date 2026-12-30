@@ -5,8 +5,8 @@
 //! swept and the election run every second, the channel sequence derived
 //! from the sync master's, and data sent only in the slots a peer shares
 //! with us, clear of the slot edges. Beyond legacy it holds a peer's TCP SYN
-//! until the peer is valid, and sends each valid peer an ICMPv6 echo now
-//! and then.
+//! until the peer is valid, sends each valid peer an ICMPv6 echo now and
+//! then, and puts the frames of a peer's Block Ack session back in order.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -14,10 +14,11 @@ use alloc::vec::Vec;
 
 use crate::channel::{Channel, Sequence};
 use crate::election::{Election, Ranking};
-use crate::frame::{self, Frame, Received};
+use crate::frame::{self, Frame, Msdu, Received};
 use crate::ip::Ipv6Packet;
 use crate::peer::{Peer, PeerInfo};
 use crate::rate::TxRate;
+use crate::reorder::{PATIENCE_US, Reorder, Taken};
 use crate::sync::{Clock, MULTICAST_GUARD_US, SLOT_US, UNICAST_GUARD_US};
 use crate::tlv::{self, Advert, HtCapabilities, Own};
 use crate::{MacAddr, TU, Time};
@@ -107,7 +108,8 @@ pub struct Config {
     /// AX201) holds up every frame behind it. Lost, it costs a TCP
     /// retransmission instead.
     pub no_ack: bool,
-    /// Accept a peer's Block Ack session (AWDL-15).
+    /// Accept a peer's Block Ack session (AWDL-15), and put its frames back
+    /// in order (OWLY-3).
     pub accept_addba: bool,
     /// Send unicast packets to one peer as A-MSDUs, up to the peer's limit.
     pub amsdu: bool,
@@ -153,6 +155,12 @@ pub struct Stats {
     pub rx_action: u64,
     pub rx_data: u64,
     pub rx_malformed: u64,
+    /// Frames of Block Ack sessions that had to wait for one before them.
+    pub rx_early: u64,
+    /// Frames of Block Ack sessions that had come before.
+    pub rx_repeated: u64,
+    /// How often one was missing for so long that the rest went on.
+    pub rx_gaps: u64,
     pub tx_action: u64,
     pub tx_unicast: u64,
     pub tx_multicast: u64,
@@ -237,6 +245,9 @@ pub struct Node {
     /// The sync master and its channel, while its sequence has no slot on
     /// ours (a shared radio).
     no_overlap: Option<(MacAddr, u8)>,
+    /// When to look for frames that have waited too long for one before
+    /// them.
+    next_gap: Option<Time>,
     stats: Stats,
 }
 
@@ -261,6 +272,7 @@ impl Node {
             echo_seq: 0,
             resume: None,
             no_overlap: None,
+            next_gap: None,
             stats: Stats::default(),
         }
     }
@@ -377,10 +389,14 @@ impl Node {
                 token,
                 params,
                 timeout,
+                start,
             } if self.cfg.accept_addba
                 && header.dst == self.cfg.addr
                 && self.peers.contains_key(&header.src) =>
             {
+                let tid = frame::block_ack_tid(params);
+                let session = Reorder::new(start, frame::block_ack_window(params));
+                self.set_session(now, header.src, tid, Some(session), out);
                 let seq = self.next_seq();
                 let bytes =
                     frame::addba_response(self.cfg.addr, header.src, seq, token, params, timeout);
@@ -394,11 +410,27 @@ impl Node {
                     },
                 });
             }
+            Received::DelBa { header, tid } if header.dst == self.cfg.addr => {
+                self.set_session(now, header.src, tid, None, out);
+            }
+            Received::BlockAckRequest {
+                dst,
+                src,
+                tid,
+                start,
+            } if dst == self.cfg.addr => {
+                let mut packets = Vec::new();
+                if let Some(s) = self.session(src, tid) {
+                    s.skip_to(start, &mut packets);
+                }
+                self.hand_on(now, src, packets, out);
+            }
             Received::Data {
                 header,
+                tid,
                 amsdu,
                 body,
-            } if header.src != self.cfg.addr => self.rx_data(now, &header, amsdu, body, out),
+            } if header.src != self.cfg.addr => self.rx_data(now, &header, tid, amsdu, body, out),
             _ => {}
         }
     }
@@ -458,6 +490,7 @@ impl Node {
         &mut self,
         now: Time,
         header: &frame::Header,
+        tid: Option<u8>,
         amsdu: bool,
         body: &[u8],
         out: &mut Vec<Action>,
@@ -470,29 +503,101 @@ impl Node {
             }
         };
         self.stats.rx_data += 1;
-        let src = header.src;
-        let peer = self.peers.get_mut(&src);
-        let (known, valid) = match peer {
-            Some(p) => {
-                // Data proves a peer is still there: an iPhone deep in a
-                // transfer can go seconds between the action frames we hear
-                // (patch `owl-07`).
-                p.last_seen = now;
-                (true, p.valid)
-            }
-            None => (false, false),
-        };
-        for m in msdus {
-            // NET-3: IPv6 only. And never another node's unicast, which a
-            // monitor hears too.
-            if m.ethertype != 0x86dd || !(m.dst == self.cfg.addr || m.dst.is_multicast()) {
-                continue;
-            }
-            let packet = Ipv6Packet {
+        if let Some(p) = self.peers.get_mut(&header.src) {
+            // Data proves a peer is still there: an iPhone deep in a
+            // transfer can go seconds between the action frames we hear
+            // (patch `owl-07`).
+            p.last_seen = now;
+        }
+        // NET-3: IPv6 only. And never another node's unicast, which a
+        // monitor hears too.
+        let ours =
+            |m: &Msdu| m.ethertype == 0x86dd && (m.dst == self.cfg.addr || m.dst.is_multicast());
+        let mut packets: Vec<Ipv6Packet> = msdus
+            .into_iter()
+            .filter(ours)
+            .map(|m| Ipv6Packet {
                 dst: m.dst,
                 src: m.src,
                 data: m.payload.to_vec(),
-            };
+            })
+            .collect();
+        if header.dst == self.cfg.addr
+            && let Some(s) = tid.and_then(|tid| self.session(header.src, tid))
+        {
+            let mut ready = Vec::new();
+            match s.receive(header.seq, packets, now, &mut ready) {
+                Taken::InOrder => {}
+                Taken::Early => {
+                    self.stats.rx_early += 1;
+                    self.next_gap.get_or_insert(now.plus(PATIENCE_US));
+                }
+                Taken::Again => self.stats.rx_repeated += 1,
+            }
+            packets = ready;
+        }
+        self.hand_on(now, header.src, packets, out);
+    }
+
+    fn session(&mut self, peer: MacAddr, tid: u8) -> Option<&mut Reorder> {
+        self.peers.get_mut(&peer)?.sessions.get_mut(&tid)
+    }
+
+    /// Ends a peer's Block Ack session, if it has one with this TID, and
+    /// begins the new one, if any.
+    fn set_session(
+        &mut self,
+        now: Time,
+        peer: MacAddr,
+        tid: u8,
+        new: Option<Reorder>,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        let old = match new {
+            Some(s) => p.sessions.insert(tid, s),
+            None => p.sessions.remove(&tid),
+        };
+        let mut packets = Vec::new();
+        if let Some(mut old) = old {
+            old.end(&mut packets);
+        }
+        self.hand_on(now, peer, packets, out);
+    }
+
+    /// Hands on the frames that have waited too long for one before them.
+    fn give_up_on_gaps(&mut self, now: Time, out: &mut Vec<Action>) {
+        let mut late = Vec::new();
+        for p in self.peers.values_mut() {
+            for s in p.sessions.values_mut() {
+                let mut packets = Vec::new();
+                if s.expire(now, &mut packets) {
+                    late.push((p.mac, packets));
+                }
+            }
+        }
+        let sessions = self.peers.values().flat_map(|p| p.sessions.values());
+        self.next_gap = sessions.filter_map(Reorder::due).min();
+        self.stats.rx_gaps += late.len() as u64;
+        for (peer, packets) in late {
+            self.hand_on(now, peer, packets, out);
+        }
+    }
+
+    /// Hands the packets a peer sent to the IP stack, as far as the peer is
+    /// known.
+    fn hand_on(
+        &mut self,
+        now: Time,
+        peer: MacAddr,
+        packets: Vec<Ipv6Packet>,
+        out: &mut Vec<Action>,
+    ) {
+        let peer = self.peers.get(&peer);
+        let (known, valid) = (peer.is_some(), peer.is_some_and(|p| p.valid));
+        for packet in packets {
             if valid {
                 if packet.dst == self.cfg.addr && packet.is_echo_reply(ECHO_ID) {
                     continue;
@@ -562,6 +667,9 @@ impl Node {
     }
 
     fn service(&mut self, now: Time, out: &mut Vec<Action>) {
+        if self.next_gap.is_some_and(|t| now >= t) {
+            self.give_up_on_gaps(now, out);
+        }
         if now >= self.next_tick {
             self.tick(now, out);
             while self.next_tick <= now {
@@ -868,8 +976,8 @@ impl Node {
         if self.cfg.neighbour_echo {
             t = t.min(self.next_echo);
         }
-        if let Some(r) = self.resume {
-            t = t.min(r);
+        for sooner in [self.resume, self.next_gap].into_iter().flatten() {
+            t = t.min(sooner);
         }
         if !self.multicast.is_empty() {
             t = t.min(now.plus(self.multicast_wait(now).max(1)));
