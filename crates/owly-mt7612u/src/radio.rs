@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use nusb::transfer::{Buffer, TransferError};
 use owly_awdl::driver::Received;
 use owly_awdl::frame::Frame;
+use tokio::time::timeout;
 
 use crate::chip::{Chip, ms};
 use crate::mcu::Firmware;
@@ -45,8 +46,8 @@ const FAILURES: u32 = 3;
 /// How long the chip may leave the frames it's given lying before it's given
 /// up. On a busy channel they wait some milliseconds.
 const STUCK: Duration = ms(5000);
-/// How long cancelled transfers may take to come back.
-const CANCELLED: Duration = ms(100);
+/// How long it may be quiet before the dongle is looked for.
+const QUIET: Duration = ms(1000);
 /// How long it may take the system to notice that the dongle was pulled.
 /// Until then its transfers just fail.
 const UNPLUGGED: Duration = ms(500);
@@ -113,10 +114,27 @@ impl<U: Usb> Radio<U> {
     /// The next frame. What there is to remember between two polls is all in
     /// `self`, so nothing is lost with the future.
     pub async fn recv(&mut self) -> Result<Received, Error> {
-        poll_fn(|cx| self.poll_recv(cx)).await
+        loop {
+            match timeout(QUIET, poll_fn(|cx| self.poll_recv(cx))).await {
+                Ok(received) => return received,
+                // On Linux the transfers of a dongle that was pulled may never
+                // come back: nusb stops looking for them when it hears that
+                // it's gone, and the system may not have returned them all by
+                // then. A node notices when it sends. Who only listens
+                // wouldn't.
+                Err(_) => self.look(),
+            }
+        }
     }
 
-    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Received, Error>> {
+    /// Has `recv` fail if the dongle is gone.
+    fn look(&mut self) {
+        if self.failed.is_none() && self.unplugged() {
+            self.failed = Some(Error::Unplugged);
+        }
+    }
+
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Received, Error>> {
         loop {
             if self.failed.is_none()
                 && let Err(e) = self.tend()
@@ -131,16 +149,7 @@ impl<U: Usb> Radio<U> {
                 return Poll::Ready(Err(e.clone()));
             }
 
-            let done = if self.rx.failure.is_none() {
-                ready!(self.rx.pipe.poll_next_complete(cx))
-            } else if let Some(done) = self.rx.pipe.wait_next_complete(CANCELLED) {
-                done
-            } else {
-                // The dongle was pulled, and nusb lost sight of them before
-                // the system gave them back.
-                self.rx.failure = Some(TransferError::Disconnected);
-                continue;
-            };
+            let done = ready!(self.rx.pipe.poll_next_complete(cx));
             if let Err(e) = done.status {
                 self.rx.fail(e);
                 continue;
@@ -215,7 +224,7 @@ impl<U: Usb> Radio<U> {
         }
     }
 
-    /// Whether the dongle is gone, now that something has failed for good.
+    /// Whether the dongle is gone.
     fn unplugged(&mut self) -> bool {
         self.chip.deadline = self.chip.usb.now() + UNPLUGGED;
         loop {

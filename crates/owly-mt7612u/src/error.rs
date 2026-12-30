@@ -40,8 +40,7 @@ pub enum Error {
     Unplugged,
     /// While the dongle ran, transfers for `what`, receiving or sending,
     /// kept failing. [`TransferError::Disconnected`] means that somebody else
-    /// took the dongle, which Linux lets them, or that the system slept. Then
-    /// opening it again helps.
+    /// took the dongle, which Linux lets them, or that the system slept.
     Failed {
         what: &'static str,
         source: TransferError,

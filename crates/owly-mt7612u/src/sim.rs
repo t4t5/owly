@@ -49,9 +49,9 @@ pub struct State {
     /// has noticed.
     pub pulled: Option<Instant>,
     pub unnoticed: TransferError,
-    /// Only one transfer of each endpoint comes back then, and cancelling
-    /// doesn't help, as when nusb loses sight of them.
-    pub loses_transfers: bool,
+    /// How many transfers of each endpoint come back then. Cancelling doesn't
+    /// help with the others, as when nusb loses sight of them.
+    pub returns: usize,
     /// Somebody else has it now.
     taken: bool,
     /// What the MCU says to the command with this number, and when.
@@ -75,8 +75,8 @@ pub struct Endpoint {
     pub halted: bool,
     /// How often the driver cleared it.
     pub cleared: usize,
-    /// What's queued doesn't come back.
-    lost: bool,
+    /// How many transfers came back since the dongle was pulled.
+    returned: usize,
     waker: Option<Waker>,
 }
 
@@ -113,7 +113,7 @@ impl Sim {
             fail: None,
             pulled: None,
             unnoticed: TransferError::Fault,
-            loses_transfers: false,
+            returns: usize::MAX,
             taken: false,
             mcu: answers,
             takes: usize::MAX,
@@ -215,13 +215,14 @@ impl State {
             // EBUSY.
             gone = Some(TransferError::Unknown(16));
         }
-        let loses = self.loses_transfers;
+        let returns = self.returns;
         let endpoint = self.endpoint(address);
         let next = endpoint.queue.iter().position(|(_, done)| done.is_none())?;
         if let Some(e) = gone {
-            if loses && std::mem::replace(&mut endpoint.lost, true) {
+            if endpoint.returned == returns {
                 return None;
             }
+            endpoint.returned += 1;
             return Some((next, Err(e)));
         }
         if endpoint.halted {
@@ -497,7 +498,7 @@ impl Pipe for SimPipe {
     fn cancel_all(&mut self) {
         let mut state = self.0.state();
         state.run();
-        if state.pulled.is_some() && state.loses_transfers {
+        if state.pulled.is_some() && state.returns < usize::MAX {
             return;
         }
         for (_, done) in &mut state.endpoint(self.1).queue {

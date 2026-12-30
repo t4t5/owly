@@ -16,8 +16,9 @@ use nusb::{Endpoint, Interface, MaybeFuture};
 use crate::Error;
 use crate::chip::{INTERFACE, endpoints};
 
-/// How long after its timeout a control request may still come back.
-const LATE: Duration = Duration::from_millis(100);
+/// How long after its timeout a control request may still come back. nusb needs
+/// a thread of its own to end one, which a busy machine can hold up.
+const LATE: Duration = Duration::from_millis(500);
 
 /// The dongle's control endpoint, and the time.
 pub(crate) trait Usb {

@@ -194,7 +194,8 @@ impl Options {
 /// longer ones.
 ///
 /// When [`Air::recv`] fails, that's for good. The [`io::Error`] has an
-/// [`Error`] in it, which says whether the dongle was unplugged.
+/// [`Error`] in it, which says whether the dongle was unplugged. It needs a
+/// tokio runtime with a timer, as [`owly_awdl::driver::spawn`] has.
 ///
 /// [`Config::max_frame`]: owly_awdl::Config::max_frame
 pub struct Mt7612u(Radio<Dongle>);

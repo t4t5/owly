@@ -14,10 +14,11 @@ categories = ["network-programming", "hardware-support"]
 [dependencies]
 nusb = "0.2.10"
 owly-awdl = { version = "0.5.0", path = "../owly-awdl", features = ["driver"] }
+tokio = { version = "1", features = ["time"] }
 tracing = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "test-util"] }
 
 [lints]
 workspace = true

@@ -1,10 +1,8 @@
 //! The driver against the simulated chip: starts, frames, and what can go
 //! wrong with both.
 
-use std::future::Future;
 use std::io;
 use std::ops::Range;
-use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -14,6 +12,7 @@ use nusb::transfer::TransferError;
 use owly_awdl::driver::Received;
 use owly_awdl::frame::Frame;
 use owly_awdl::{BSSID, Channel, MacAddr, TxRate};
+use tokio::time::timeout;
 
 use crate::packet::receive;
 use crate::radio::Radio;
@@ -71,7 +70,7 @@ fn failure(sim: &Sim) -> &'static str {
 
 /// Polls for a frame once, and drops the future.
 fn poll_with(radio: &mut Radio<Sim>, waker: &Waker) -> Poll<Result<Received, Error>> {
-    pin!(radio.recv()).poll(&mut Context::from_waker(waker))
+    radio.poll_recv(&mut Context::from_waker(waker))
 }
 
 fn poll(radio: &mut Radio<Sim>) -> Poll<Result<Received, Error>> {
@@ -759,16 +758,20 @@ fn a_pulled_dongle_is_unplugged() {
     }
 }
 
-#[test]
-fn transfers_that_went_with_the_dongle_are_not_waited_for() {
-    let (sim, mut radio) = running();
-    let now = sim.state().now;
-    sim.state().loses_transfers = true;
-    sim.state().pulled = Some(now);
-    let failed = poll(&mut radio);
-    assert!(matches!(failed, Poll::Ready(Err(Error::Unplugged))));
-    drop(radio);
-    assert!(sim.state().now - now < ms(700));
+#[tokio::test(start_paused = true)]
+async fn a_quiet_dongle_is_looked_for() {
+    // Whether or not a transfer that failed says that something is wrong.
+    for returns in [0, 1] {
+        let (sim, mut radio) = running();
+        assert!(timeout(ms(10_000), radio.recv()).await.is_err());
+        let now = sim.state().now;
+        sim.state().returns = returns;
+        sim.state().pulled = Some(now);
+        let failed = timeout(ms(1500), radio.recv()).await;
+        assert!(matches!(failed, Ok(Err(Error::Unplugged))));
+        drop(radio);
+        assert!(sim.state().now - now < ms(700));
+    }
 }
 
 #[test]
