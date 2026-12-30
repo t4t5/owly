@@ -342,21 +342,18 @@ impl<U: Usb> Chip<U> {
         self.wait_for(MAC_STATUS, idle, ms(10), ms(100))?;
 
         self.step = "clearing the key tables";
-        for i in 0..256 {
-            self.write(WCID_ATTR_BASE + 4 * i, 0)?;
-            if i < 128 {
-                self.zero::<8>(WCID_ADDR_BASE + 8 * i)?;
-            }
+        // In as few requests as it can be, as each may take milliseconds.
+        for i in 0..16 {
+            self.zero::<64>(WCID_ATTR_BASE + 64 * i)?;
+            self.zero::<64>(WCID_ADDR_BASE + 64 * i)?;
         }
         for (modes, keys) in [
             (SKEY_MODE_BASE_0, SKEY_BASE_0),
             (SKEY_MODE_BASE_1, SKEY_BASE_1),
         ] {
-            for i in 0..4 {
-                self.write(modes + 4 * i, 0)?;
-            }
-            for i in 0..32 {
-                self.zero::<32>(keys + 32 * i)?;
+            self.zero::<16>(modes)?;
+            for i in 0..16 {
+                self.zero::<64>(keys + 64 * i)?;
             }
         }
 

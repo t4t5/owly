@@ -23,7 +23,7 @@ const ADDR: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x01]);
 const PEER: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x02]);
 
 /// The most a start may take, and what comes after a failed one.
-const LONGEST: Duration = Duration::from_secs(6);
+const LONGEST: Duration = Duration::from_secs(11);
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -321,7 +321,7 @@ fn the_mcu_has_to_answer_each_command() {
         ),
         // It's slow with all of them. The time for a start is over then.
         (
-            |seq| vec![(ms(500), answer(seq, 0))],
+            |seq| vec![(ms(1000), answer(seq, 0))],
             Err("calibrating the radio"),
         ),
         // It answers another command, or says something else about ours.

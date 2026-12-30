@@ -17,8 +17,9 @@ use crate::usb::{Pipe, Pipes, Usb};
 use crate::{Error, Options};
 
 /// The longest a start may take, whatever goes wrong. A good one takes about a
-/// second.
-const START_TIME: Duration = ms(5000);
+/// second, but on Windows a few with the dongle at a USB 2 port, where every
+/// request takes milliseconds.
+const START_TIME: Duration = ms(10_000);
 /// The longest it may take to stop the chip, and how much of that it has to
 /// send what it holds.
 const STOP_TIME: Duration = ms(300);
