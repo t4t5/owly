@@ -178,9 +178,18 @@ pub struct HtCapabilities {
 }
 
 impl HtCapabilities {
-    /// One spatial stream, all its MCS: what a node here announces.
+    /// One spatial stream, all its MCS: what a node here announces by default.
     pub const ONE_STREAM: HtCapabilities = HtCapabilities {
         capabilities: 0x11ce,
+        ampdu_params: 0x1b,
+        rx_mcs: 0xff,
+    };
+
+    /// One spatial stream at 20 MHz, all its MCS (`0x018c`): [`ONE_STREAM`]
+    /// without the three 40 MHz capability bits, for radios that listen
+    /// 20 MHz wide.
+    pub const ONE_STREAM_20MHZ: HtCapabilities = HtCapabilities {
+        capabilities: 0x018c,
         ampdu_params: 0x1b,
         rx_mcs: 0xff,
     };

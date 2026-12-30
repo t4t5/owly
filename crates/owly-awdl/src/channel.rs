@@ -48,9 +48,29 @@ impl Channel {
         if self.0 <= 14 { 0x51 } else { 0x80 }
     }
 
+    /// Its 20 MHz global operating class (IEEE 802.11 Annex E): 81 on
+    /// 2.4 GHz, 115 on channels 36 to 48, 118 on 52 to 64, 121 on 100 to
+    /// 144, 124 on 149 to 161, 125 on 165 to 177, and 128 otherwise.
+    pub const fn opclass_20mhz(self) -> u8 {
+        match self.0 {
+            0..=14 => 0x51,
+            36..=48 => 0x73,
+            52..=64 => 0x76,
+            100..=144 => 0x79,
+            149..=161 => 0x7c,
+            165..=177 => 0x7d,
+            _ => 0x80,
+        }
+    }
+
     /// One slot naming this channel, in the opclass encoding.
     pub const fn slot(self) -> [u8; 2] {
         [self.0, self.opclass()]
+    }
+
+    /// One slot naming this channel with `opclass`, in the opclass encoding.
+    pub const fn slot_with_opclass(self, opclass: u8) -> [u8; 2] {
+        [self.0, opclass]
     }
 }
 
@@ -119,6 +139,14 @@ impl Sequence {
         Sequence {
             encoding: Encoding::OpClass,
             slots: [channel.slot(); SLOTS],
+        }
+    }
+
+    /// `channel` with `opclass` in every slot, in the opclass encoding.
+    pub const fn fixed_with_opclass(channel: Channel, opclass: u8) -> Sequence {
+        Sequence {
+            encoding: Encoding::OpClass,
+            slots: [channel.slot_with_opclass(opclass); SLOTS],
         }
     }
 
@@ -317,5 +345,18 @@ mod tests {
         assert_eq!(Channel::from_freq_mhz(2437), Some(Channel(6)));
         assert_eq!(Channel::from_freq_mhz(2436), None);
         assert_eq!(Channel(0).freq_mhz(), None);
+    }
+
+    #[test]
+    fn twenty_mhz_operating_classes_round_trip() {
+        assert_eq!(Channel(6).opclass_20mhz(), 81);
+        assert_eq!(Channel(44).opclass_20mhz(), 115);
+        assert_eq!(Channel(149).opclass_20mhz(), 124);
+        assert_eq!(Channel(165).opclass_20mhz(), 125);
+        let s = Sequence::fixed_with_opclass(Channel(44), Channel(44).opclass_20mhz());
+        assert_eq!(s.slots[0], [44, 115]);
+        let mut out = Vec::new();
+        s.put(&mut out);
+        assert_eq!(Sequence::parse(&out), Ok(s));
     }
 }

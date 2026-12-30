@@ -12,7 +12,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::channel::{Channel, Sequence};
+use crate::channel::{Channel, Encoding, Sequence};
 use crate::election::{Election, Ranking};
 use crate::frame::{self, Frame, Received};
 use crate::ip::Ipv6Packet;
@@ -124,6 +124,13 @@ pub struct Config {
     /// for radios whose firmware never sends group frames from an ad-hoc
     /// cell and resets when its queue stalls (Intel 8265).
     pub unicast_groups: bool,
+    /// What the HT Capabilities TLV announces; `None` leaves the TLV out.
+    /// [`HtCapabilities::ONE_STREAM`] (40 MHz) by default; a 20 MHz radio on
+    /// 5 GHz can announce [`HtCapabilities::ONE_STREAM_20MHZ`].
+    pub ht: Option<HtCapabilities>,
+    /// The operating class announced for our channel in the opclass
+    /// encoding, in place of [`Channel::opclass`] (which is 128 on 5 GHz).
+    pub opclass: Option<u8>,
 }
 
 impl Config {
@@ -143,6 +150,8 @@ impl Config {
             neighbour_echo: true,
             max_peers: MAX_PEERS,
             unicast_groups: false,
+            ht: Some(HtCapabilities::ONE_STREAM),
+            opclass: None,
         }
     }
 }
@@ -169,8 +178,6 @@ pub struct Stats {
 
 /// Announced in the Version TLV: macOS, as legacy announced.
 const DEVCLASS: u8 = tlv::devclass::MACOS;
-/// What the HT Capabilities TLV announces.
-const HT: HtCapabilities = HtCapabilities::ONE_STREAM;
 /// PSFs every 110 TU (§3.2).
 const PSF_INTERVAL_TU: u16 = 110;
 /// Peers unheard for this long are dropped: 5 s, as legacy patch `owl-07`
@@ -243,9 +250,10 @@ pub struct Node {
 impl Node {
     pub fn new(cfg: Config, now: Time) -> Node {
         let clock = Clock::new(now);
+        let opclass = cfg.opclass.unwrap_or_else(|| cfg.radio.channel.opclass());
         Node {
             election: Election::own(cfg.addr),
-            sequence: Sequence::fixed(cfg.radio.channel),
+            sequence: Sequence::fixed_with_opclass(cfg.radio.channel, opclass),
             next_psf: now.plus(PSF_INTERVAL_TU as u64 * TU),
             next_mif: now,
             next_tick: now.plus(TICK_US),
@@ -667,11 +675,12 @@ impl Node {
         } else {
             self.peers.get(&self.election.sync).and_then(|p| p.sequence)
         };
+        let opclass = self.cfg.opclass.unwrap_or_else(|| home.opclass());
         self.no_overlap = None;
         self.sequence = match (self.cfg.radio.presence, master) {
-            (Presence::Fixed, _) | (_, None) => Sequence::fixed(home),
+            (Presence::Fixed, _) | (_, None) => Sequence::fixed_with_opclass(home, opclass),
             (Presence::Share, Some(theirs)) => {
-                let (ours, kept) = theirs.intersect(home.0);
+                let (mut ours, kept) = theirs.intersect(home.0);
                 if kept == 0 {
                     // Rather than announce that we're never available,
                     // which would have the phone stop addressing us, keep
@@ -679,6 +688,15 @@ impl Node {
                     self.stats.no_overlap += 1;
                     self.no_overlap = Some((self.election.sync, theirs.dominant(0)));
                     return;
+                }
+                if let Some(opclass) = self.cfg.opclass
+                    && ours.encoding == Encoding::OpClass
+                {
+                    for slot in &mut ours.slots {
+                        if slot[0] != 0 {
+                            slot[1] = opclass;
+                        }
+                    }
                 }
                 ours
             }
@@ -698,7 +716,7 @@ impl Node {
             psf_interval_tu: PSF_INTERVAL_TU,
             sequence: &self.sequence,
             election: &self.election,
-            ht: Some(HT),
+            ht: self.cfg.ht,
         };
         let mif = subtype == frame::subtype::MIF;
         let bytes = frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {

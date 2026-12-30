@@ -545,3 +545,78 @@ fn block_ack_sessions_are_accepted_only_when_asked_to() {
         assert_eq!(answered, accept);
     }
 }
+
+#[test]
+fn config_sets_ht_capabilities_and_operating_class() {
+    let radio = RadioConstraints {
+        channel: Channel(44),
+        presence: Presence::Fixed,
+    };
+    let mut cfg = Config::new(US, "owly", radio);
+    cfg.ht = Some(HtCapabilities::ONE_STREAM_20MHZ);
+    cfg.opclass = Some(Channel(44).opclass_20mhz());
+    let mut n = Node::new(cfg, START);
+
+    // First timer emits a MIF; 110 TU later emits a PSF. Both carry the
+    // configured HT capabilities and operating class.
+    let mut checked = 0;
+    for at in [START, START.plus(110 * TU)] {
+        let actions = tick(&mut n, at);
+        for f in transmits(&actions) {
+            if let Ok(frame::Received::Action { tlvs, .. }) = frame::parse(&f.bytes) {
+                let advert = tlv::Advert::parse(tlvs).unwrap();
+                assert_eq!(advert.ht, Some(HtCapabilities::ONE_STREAM_20MHZ));
+                assert_eq!(advert.ht.unwrap().capabilities, 0x018c);
+                let seq = advert.sequence.unwrap();
+                assert!(seq.slots.iter().all(|&slot| slot == [44, 115]));
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 2);
+}
+
+#[test]
+fn config_ht_none_omits_ht_capabilities_tlv() {
+    let radio = RadioConstraints {
+        channel: Channel(149),
+        presence: Presence::Fixed,
+    };
+    let mut cfg = Config::new(US, "owly", radio);
+    cfg.ht = None;
+    let mut n = Node::new(cfg, START);
+    let actions = tick(&mut n, START);
+    let mif = transmits(&actions)
+        .into_iter()
+        .find_map(|f| match frame::parse(&f.bytes) {
+            Ok(frame::Received::Action { tlvs, .. }) => Some(tlvs.to_vec()),
+            _ => None,
+        })
+        .expect("no MIF emitted");
+    assert!(
+        tlv::tlvs(&mif)
+            .map(Result::unwrap)
+            .all(|t| t.kind != tlv::kind::HT_CAPABILITIES)
+    );
+    assert_eq!(tlv::Advert::parse(&mif).unwrap().ht, None);
+}
+
+#[test]
+fn shared_radio_applies_configured_opclass_only_to_kept_slots() {
+    let radio = RadioConstraints {
+        channel: Channel(149),
+        presence: Presence::Share,
+    };
+    let mut cfg = Config::new(US, "owly", radio);
+    cfg.opclass = Some(Channel(149).opclass_20mhz());
+    let mut n = Node::new(cfg, START);
+    meet(&mut n, &seq(PHONE_SEQ));
+    for (i, &ch) in PHONE_SEQ.iter().enumerate() {
+        let slot = n.sequence().slots[i];
+        if ch == 149 {
+            assert_eq!(slot, [149, 124]);
+        } else {
+            assert_eq!(slot, [0, 0]);
+        }
+    }
+}

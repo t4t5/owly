@@ -55,6 +55,7 @@ pub use node::{
 };
 pub use peer::PeerInfo;
 pub use rate::TxRate;
+pub use tlv::HtCapabilities;
 
 /// A monotonic count of microseconds from an epoch the caller picks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
