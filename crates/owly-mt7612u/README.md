@@ -17,7 +17,7 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", ATTR{idProduct}=="7612", TAG+="uaccess
 
 ## Status
 
-Tested on Linux with one dongle, `0e8d:7612`: an iPhone 15 Pro Max on iOS 27.2.1 sent files to it on channel 149. Not tried yet: sending to a phone, a phone on 6 or 44, the other dongles `find` lists, and other systems.
+Tested with two `0e8d:7612` dongles and an iPhone 15 Pro Max on iOS 27.2.1. On Linux the phone sent files to it on channels 149 and 6, and on Windows 11 it sent files to the phone on 149. Not tried yet: a phone on 44, the other dongles `find` lists, macOS and Android.
 
 On 0.x until Owly 1.0: the API can change between minor versions.
 
