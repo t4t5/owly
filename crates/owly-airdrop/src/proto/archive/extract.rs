@@ -298,12 +298,20 @@ impl Rules {
 }
 
 /// SEC-2: the `n`th alternative to `name` when it's taken, as
-/// `photo (1).jpg`. The extension stays last; dotfiles keep their dot.
+/// `photo (1).jpg`. The extension stays last; dotfiles keep their dot. A name
+/// that would get too long for a file loses the end of its stem.
 pub fn collision_name(name: &str, n: u32) -> String {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => format!("{} ({n}){}", &name[..dot], &name[dot..]),
-        _ => format!("{name} ({n})"),
+    let (stem, extension) = match name.rfind('.') {
+        // Something longer than that isn't an extension.
+        Some(dot) if dot > 0 && name.len() - dot < MAX_COMPONENT / 2 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let tail = format!(" ({n}){extension}");
+    let mut end = stem.len().min(MAX_COMPONENT - tail.len());
+    while !stem.is_char_boundary(end) {
+        end -= 1;
     }
+    format!("{}{tail}", &stem[..end])
 }
 
 #[cfg(test)]
@@ -547,5 +555,24 @@ mod tests {
         assert_eq!(collision_name("photo.jpg", 1), "photo (1).jpg");
         assert_eq!(collision_name("README", 2), "README (2)");
         assert_eq!(collision_name(".bashrc", 1), ".bashrc (1)");
+    }
+
+    // spec: SEC-2
+    #[test]
+    fn numbered_names_stay_short_enough() {
+        for name in [
+            "n".repeat(255),
+            format!("{}.jpg", "n".repeat(251)),
+            format!("{}.jpg", "\u{3042}".repeat(83)),
+            format!("a.{}", "x".repeat(253)),
+        ] {
+            RelPath::file_name(&name).unwrap();
+            for n in [1, 9999] {
+                let numbered = collision_name(&name, n);
+                RelPath::file_name(&numbered).unwrap();
+                assert!(numbered.contains(&format!(" ({n})")), "{numbered}");
+                assert_eq!(numbered.ends_with(".jpg"), name.ends_with(".jpg"));
+            }
+        }
     }
 }
