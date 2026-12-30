@@ -1,0 +1,23 @@
+[package]
+name = "owly-mt7612u"
+description = "A userspace USB driver for the MediaTek MT7612U Wi-Fi chip, as a radio for owly-awdl."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Ported from the Linux mt76 driver, which is BSD-3-Clause-Clear; the rest is
+# MIT, as the workspace is.
+license = "MIT AND BSD-3-Clause-Clear"
+repository.workspace = true
+keywords = ["awdl", "airdrop", "wifi", "usb", "mt7612u"]
+categories = ["network-programming", "hardware-support"]
+
+[dependencies]
+nusb = "0.2.10"
+owly-awdl = { version = "0.5.0", path = "../owly-awdl", features = ["driver"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "signal", "time"] }
+
+[lints]
+workspace = true
