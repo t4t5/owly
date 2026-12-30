@@ -11,7 +11,8 @@ use std::time::Duration;
 use owly_awdl::driver::{self, Air, Netif, Received, Running};
 use owly_awdl::frame::Frame;
 use owly_awdl::{
-    Channel, Config, Ipv6Packet, MacAddr, PeerInfo, Presence, RadioConstraints, UNICAST_QUEUE,
+    Channel, Config, Ipv6Packet, MacAddr, PeerInfo, Presence, RadioConstraints, UNICAST_LIMIT,
+    UNICAST_QUEUE,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -334,4 +335,92 @@ async fn the_host_is_not_read_while_the_queue_is_full() {
     assert_eq!(got, (0..1000).collect::<Vec<_>>());
     a.running.stop();
     b.running.stop();
+}
+
+/// A UDP packet, which counts as talking to us, unlike an echo request.
+fn udp(from: u8, to: u8, n: u16) -> Ipv6Packet {
+    let mut p = Ipv6Packet::echo_request(mac(from), mac(to), 0x1234, n, b"numbered");
+    p.data[6] = 17;
+    p
+}
+
+/// Host 1, host 2, and a third node on `channel`. All hear each other, but
+/// nothing can go to one that says it's on another channel in every slot.
+async fn with_a_third(channel: u8) -> (Host, Host, Host) {
+    let (a_tx, mut a_out) = mpsc::unbounded_channel::<Received>();
+    let (a_in, a_rx) = mpsc::unbounded_channel();
+    let (b_in, b_rx) = mpsc::unbounded_channel();
+    let (c_in, c_rx) = mpsc::unbounded_channel();
+    let mut a = host(1, a_tx, a_rx);
+    let mut b = host(2, a_in.clone(), b_rx);
+    let mut third = config(3);
+    third.radio.channel = Channel(channel);
+    let c = host_with(third, a_in, c_rx);
+    tokio::spawn(async move {
+        while let Some(heard) = a_out.recv().await {
+            let _ = b_in.send(heard.clone());
+            let _ = c_in.send(heard);
+        }
+    });
+    let met = tokio::time::timeout(Duration::from_secs(5), async {
+        a.peers.wait_for(|p| p.len() == 2).await.unwrap();
+        b.peers.wait_for(|p| p.len() == 1).await.unwrap();
+    })
+    .await;
+    assert!(met.is_ok(), "they never met");
+    (a, b, c)
+}
+
+/// Has a's host send the third node `n` packets, and gives the node time to
+/// read them.
+async fn send_the_third(a: &Host, n: u16) {
+    for i in 0..n {
+        let p = Ipv6Packet::echo_request(mac(1), mac(3), 1, i, b"third");
+        a.send.send(p).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+// spec: OWLY-4
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_shares_no_slot_holds_up_nobody() {
+    let (a, mut b, c) = with_a_third(44).await;
+    send_the_third(&a, 1000).await;
+    send_many(&a, 100);
+    let got = received(&mut b, 100, Duration::from_millis(1500)).await;
+    assert_eq!(got, (0..100).collect::<Vec<_>>());
+    a.running.stop();
+    b.running.stop();
+    c.running.stop();
+}
+
+// spec: OWLY-4
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_is_read_on_while_another_peer_talks_to_us() {
+    let (a, mut b, mut c) = with_a_third(6).await;
+    a.full.store(true, Ordering::Relaxed);
+    send_the_third(&a, 1000).await;
+    // Nor does it when the other one only pings.
+    let ping = Ipv6Packet::echo_request(mac(2), mac(1), 1, 0, b"ping");
+    b.send.send(ping).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let read = a.read.load(Ordering::Relaxed);
+    assert!(read > 0 && read <= UNICAST_QUEUE, "read {read}");
+    send_many(&a, 100);
+    b.send.send(udp(2, 1, 0)).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.read.load(Ordering::Relaxed), 1100);
+    a.full.store(false, Ordering::Relaxed);
+    let got = received(&mut b, 100, Duration::from_secs(3)).await;
+    assert_eq!(got, (0..100).collect::<Vec<_>>());
+    // The third's made room for them.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut third = 0;
+    while let Ok(p) = c.delivered.try_recv() {
+        third += usize::from(p.data.ends_with(b"third"));
+    }
+    assert!(third > 0 && third <= UNICAST_LIMIT - 100, "third {third}");
+    a.running.stop();
+    b.running.stop();
+    c.running.stop();
 }

@@ -34,6 +34,8 @@ Accepting Block Ack (AWDL-15) only helps where the hardware answers A-MPDUs itse
 
 **OWLY-2** (SHOULD) A node SHOULD send each valid peer an ICMPv6 echo request, link-local to link-local, every 3 s, which makes Apple peers learn its neighbor entry. Its replies need not reach the IP stack.
 
+**OWLY-4** (SHOULD) Packets for all peers wait for their slots in one queue, and the host's own queue behind it is one for all peers too. So a peer that's away, or that never comes to our channel but has us answer its pings, could keep the ACKs for everybody else from leaving. When the queue is full, the peer with the most packets in it SHOULD lose its newest to make room for another's. For a single transfer it's better to leave the packets with the host than to drop them, so a node SHOULD stop reading from the host well before that, unless the peer with the most shares no slot with it, or another peer talks to it. ICMPv6 doesn't count as talking, as anybody can ping for as long as they like.
+
 - **Finding a receiving iPhone (DISC-5):** an iPhone's mDNS doesn't reach a Linux node's `awdl0`, so Owly's sender also tries `/Discover` at each AWDL peer while it advertises over BLE, and keeps trying until the phone wakes. `owly browse` does the same when owlyd has the radio up.
 - **Early SYNs (AWDL-18):** `owly-awdl` hands packets to the kernel's IP stack, whose SYN-ACK would wait on neighbor discovery, which AWDL doesn't carry. So it holds the SYN until the peer's neighbor entry exists.
 - **MAC address (AWDL-2):** if udev or NetworkManager rewrites `awdl0`'s MAC address, peers connect to an address the interface doesn't have. `owly-radio` pins it for the session.

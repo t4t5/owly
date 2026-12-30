@@ -9,7 +9,7 @@ use owly_awdl::sync::{SLOT_US, UNICAST_GUARD_US};
 use owly_awdl::tlv::{self, HtCapabilities, Own};
 use owly_awdl::{
     Action, Channel, Config, Input, Ipv6Packet, MacAddr, Node, Presence, RadioConstraints,
-    Sequence, TU, Time,
+    Sequence, TU, Time, UNICAST_LIMIT,
 };
 
 const US: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x01]);
@@ -411,6 +411,40 @@ fn packets_for_a_peer_that_went_are_dropped_with_it() {
     assert_eq!(n.stats().dropped_no_peer, queued as u64);
     assert_eq!(n.stats().dropped_expired, 0);
     assert_eq!(n.no_overlap(), None, "no master, no overlap to miss");
+}
+
+// spec: OWLY-4
+#[test]
+fn a_full_queue_takes_from_the_peer_with_the_most() {
+    const OTHER: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x77]);
+    // On 44, where neither ever is, so nothing goes.
+    let mut n = node(44, Presence::Share);
+    let mut t = meet(&mut n, &seq(PHONE_SEQ));
+    t = t.plus(1000);
+    feed(
+        &mut n,
+        t,
+        &frame_from(OTHER, subtype::MIF, &seq(PHONE_SEQ), 456, 64),
+    );
+    let send = |n: &mut Node, to, i: usize| {
+        let packet = Ipv6Packet::echo_request(US, to, 1, i as u16, b"payload");
+        n.handle(Input::Outbound { now: t, packet }).for_each(drop);
+    };
+    assert!(!n.shares_slot(PHONE) && !n.shares_slot(OTHER));
+    let count = |n: &Node, mac| n.waiting().filter(|to| *to == mac).count();
+    for i in 0..UNICAST_LIMIT + 50 {
+        send(&mut n, PHONE, i);
+    }
+    assert_eq!(n.backlog(), UNICAST_LIMIT);
+    let dropped = n.stats().dropped_queue_full;
+    // The other's take the place of the phone's, up to half of the queue.
+    for i in 0..UNICAST_LIMIT {
+        send(&mut n, OTHER, i);
+        assert_eq!(n.backlog(), UNICAST_LIMIT);
+    }
+    assert_eq!(count(&n, OTHER), UNICAST_LIMIT / 2);
+    assert_eq!(count(&n, PHONE), UNICAST_LIMIT / 2);
+    assert_eq!(n.stats().dropped_queue_full, dropped + UNICAST_LIMIT as u64);
 }
 
 // spec: AWDL-16

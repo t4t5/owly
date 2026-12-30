@@ -22,7 +22,10 @@ use std::vec::Vec;
 use tokio::sync::watch;
 
 use crate::frame::Frame;
-use crate::{Action, Config, Input, Ipv6Packet, MacAddr, Node, PeerInfo, Time, UNICAST_QUEUE};
+use crate::node::longest;
+use crate::{
+    Action, Config, Input, Ipv6Packet, MacAddr, Node, PeerInfo, Time, UNICAST_LIMIT, UNICAST_QUEUE,
+};
 
 /// Unicast the radio couldn't take is kept for its peer's next slot, as
 /// legacy kept it (patch `owl-07`: dropped, 8383 frames in one 34 MB receive
@@ -36,6 +39,11 @@ const RETRY_US: u64 = 100_000;
 /// How soon to try again once the radio's queue was full.
 const RETRY_PAUSE: Duration = Duration::from_micros(500);
 const STATS_EVERY: Duration = Duration::from_secs(10);
+/// How long after its last packet a peer still counts as talking to us.
+const TALKING_US: u64 = 2_000_000;
+/// The next header of ICMPv6, and where it is in an IPv6 packet.
+const ICMPV6: u8 = 58;
+const NEXT_HEADER: usize = 6;
 
 /// A frame heard on the air.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +146,7 @@ where
                 stopped,
                 unicast: VecDeque::new(),
                 multicast: VecDeque::new(),
+                talking: Vec::new(),
                 full: false,
                 overlap: None,
                 tx: TxStats::default(),
@@ -200,6 +209,8 @@ struct TxStats {
     /// Frames given up on: action frames at once, others when their peer
     /// went or their time ran out.
     dropped: u64,
+    /// Packets dropped here because too many waited for their peer.
+    crowded: u64,
 }
 
 struct Driver<A, N> {
@@ -212,6 +223,8 @@ struct Driver<A, N> {
     /// Data frames the radio had no room for, with when the node sent them.
     unicast: VecDeque<(Time, Frame)>,
     multicast: VecDeque<(Time, Frame)>,
+    /// Peers that sent us something other than ICMPv6, and when last.
+    talking: Vec<(MacAddr, Time)>,
     /// The radio's queue was full at the last try.
     full: bool,
     /// The no-overlap last logged.
@@ -246,7 +259,10 @@ impl<A: Air, N: Netif> Driver<A, N> {
                     self.netif.peer_down(m);
                     self.publish_peers();
                 }
-                Action::Deliver(p) => self.netif.deliver(p),
+                Action::Deliver(p) => {
+                    self.note_talking(&p);
+                    self.netif.deliver(p);
+                }
             }
         }
         self.log_overlap();
@@ -371,12 +387,79 @@ impl<A: Air, N: Netif> Driver<A, N> {
         Some(self.instant(now.plus(wait.max(1))))
     }
 
+    /// Remembers who talks to us. An echo request doesn't count: anybody may
+    /// send those all day, and losing an answer harms nobody.
+    fn note_talking(&mut self, packet: &Ipv6Packet) {
+        if packet.dst.is_multicast() || packet.data.get(NEXT_HEADER) == Some(&ICMPV6) {
+            return;
+        }
+        // An aggregate can name any source.
+        if self.node.peer(packet.src).is_none() {
+            return;
+        }
+        let now = self.now();
+        self.talking
+            .retain(|(mac, at)| *mac != packet.src && now.since(*at) <= TALKING_US);
+        self.talking.push((packet.src, now));
+    }
+
+    /// The peers that unicast waits for, one entry for each frame here and
+    /// each packet in the node.
+    fn waiting(&self) -> impl Iterator<Item = MacAddr> {
+        self.unicast
+            .iter()
+            .map(|(_, f)| f.to)
+            .chain(self.node.waiting())
+    }
+
+    fn backlog(&self) -> usize {
+        self.node.backlog() + self.unicast.len()
+    }
+
     /// Whether to read the host's next packet. Not while as many as the
     /// node queues wait already, as legacy stopped reading `awdl0` while it
     /// held a frame: the host's queue holds them meanwhile, and drops the newest
     /// when full rather than the node dropping its oldest.
+    ///
+    /// But the host's queue holds packets for all peers. So we read on when
+    /// the peer that most of ours wait for shares no slot with us, or when
+    /// somebody else talks to us, whose answers may be stuck behind packets
+    /// for that one (OWLY-4).
     fn takes_outbound(&self) -> bool {
-        self.node.backlog() + self.unicast.len() < UNICAST_QUEUE
+        if self.backlog() < UNICAST_QUEUE {
+            return true;
+        }
+        let Some(most) = longest(self.waiting()) else {
+            return true;
+        };
+        let now = self.now();
+        !self.node.shares_slot(most)
+            || self
+                .talking
+                .iter()
+                .any(|(mac, at)| *mac != most && now.since(*at) <= TALKING_US)
+    }
+
+    /// Hands the node a packet of the host's. When too many wait already,
+    /// the peer that has the most loses its newest (OWLY-4).
+    fn outbound(&mut self, packet: Ipv6Packet) {
+        if self.backlog() >= UNICAST_LIMIT && self.node.peer(packet.dst).is_some() {
+            let most = longest(self.waiting().chain([packet.dst]));
+            if most == Some(packet.dst) {
+                self.tx.crowded += 1;
+                return;
+            }
+            // The node's are newer than the ones the radio had no room for.
+            if let Some(peer) = most
+                && !self.node.drop_newest(peer)
+                && let Some(at) = self.unicast.iter().rposition(|(_, f)| f.to == peer)
+            {
+                self.unicast.remove(at);
+                self.tx.crowded += 1;
+            }
+        }
+        let now = self.now();
+        self.handle(Input::Outbound { now, packet });
     }
 
     fn publish_peers(&self) {
@@ -411,7 +494,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
             s.rx_malformed,
             s.delivered,
             s.dropped_no_peer,
-            s.dropped_queue_full,
+            s.dropped_queue_full + self.tx.crowded,
             s.dropped_expired,
             s.syn_held,
             s.syn_released,
@@ -444,10 +527,7 @@ async fn run<A: Air, N: Netif>(mut d: Driver<A, N>) -> Result<(), String> {
                 Err(e) => return Err(e.to_string()),
             },
             r = d.netif.recv(), if d.takes_outbound() => match r {
-                Ok(packet) => {
-                    let now = d.now();
-                    d.handle(Input::Outbound { now, packet });
-                }
+                Ok(packet) => d.outbound(packet),
                 Err(e) => return Err(e.to_string()),
             },
             _ = tokio::time::sleep_until(wake) => {

@@ -12,7 +12,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::channel::{Channel, Sequence};
+use crate::channel::{Channel, SLOTS, Sequence};
 use crate::election::{Election, Ranking};
 use crate::frame::{self, Frame, Received};
 use crate::ip::Ipv6Packet;
@@ -188,10 +188,13 @@ const ECHO_PAYLOAD: &[u8] = b"owly";
 const PACKET_EXPIRY_US: u64 = 2_000_000;
 /// A held SYN waits this long for its peer to turn valid.
 const SYN_HOLD_US: u64 = 2_000_000;
-/// Unicast packets waiting for their peer's slot at most. Beyond it the
-/// oldest is dropped, so a host should stop handing in packets while
-/// [`Node::backlog`] is this long, as legacy stopped reading `awdl0`.
+/// A host should stop handing in packets while [`Node::backlog`] is this long,
+/// as legacy stopped reading `awdl0`, unless the next may be for another peer
+/// than most of those (OWLY-4).
 pub const UNICAST_QUEUE: usize = 128;
+/// Unicast packets waiting for their peer's slot at most. Beyond it the peer
+/// with the most waiting loses its newest.
+pub const UNICAST_LIMIT: usize = 512;
 /// Multicast packets waiting at most, as many as legacy kept.
 const MULTICAST_QUEUE: usize = 16;
 const HELD_SYNS: usize = 128;
@@ -209,6 +212,19 @@ const BURST_PAUSE_US: u64 = 500;
 const AMSDU_PACKETS: usize = 8;
 /// What a peer that announces no HT capabilities is assumed to take.
 const AMSDU_DEFAULT_MAX: usize = 3839;
+
+/// The peer that most of these packets are for, the first of several.
+pub(crate) fn longest(waiting: impl Iterator<Item = MacAddr>) -> Option<MacAddr> {
+    let mut counts: Vec<(MacAddr, usize)> = Vec::new();
+    for to in waiting {
+        match counts.iter_mut().find(|(mac, _)| *mac == to) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((to, 1)),
+        }
+    }
+    let most = counts.iter().map(|(_, n)| *n).max()?;
+    counts.iter().find(|(_, n)| *n == most).map(|(mac, _)| *mac)
+}
 
 struct Queued {
     packet: Ipv6Packet,
@@ -333,9 +349,37 @@ impl Node {
         self.peers.get(&to).map(|p| self.unicast_wait(p, now))
     }
 
+    /// Whether `to` is a peer that's on our channel in any slot, so that what
+    /// waits for it can go at some time.
+    pub fn shares_slot(&self, to: MacAddr) -> bool {
+        let sequence = self.peers.get(&to).and_then(|p| p.sequence);
+        sequence.is_some_and(|theirs| {
+            (0..SLOTS).any(|slot| {
+                let own = self.own_channel(slot);
+                own != 0 && own == theirs.channel(slot)
+            })
+        })
+    }
+
     /// Unicast packets waiting for their peer's slot (see [`UNICAST_QUEUE`]).
     pub fn backlog(&self) -> usize {
         self.unicast.len()
+    }
+
+    /// Whom each of them is for, the oldest first.
+    pub fn waiting(&self) -> impl Iterator<Item = MacAddr> {
+        self.unicast.iter().map(|q| q.packet.dst)
+    }
+
+    /// Drops the newest packet waiting for `to`, to make room (OWLY-4).
+    /// False when there's none.
+    pub fn drop_newest(&mut self, to: MacAddr) -> bool {
+        let Some(at) = self.unicast.iter().rposition(|q| q.packet.dst == to) else {
+            return false;
+        };
+        self.unicast.remove(at);
+        self.stats.dropped_queue_full += 1;
+        true
     }
 
     /// While the radio shares its channel and the sync master's sequence has
@@ -552,9 +596,15 @@ impl Node {
                 self.stats.dropped_no_peer += 1;
                 return;
             }
-            if self.unicast.len() == UNICAST_QUEUE {
-                self.unicast.pop_front();
-                self.stats.dropped_queue_full += 1;
+            if self.unicast.len() >= UNICAST_LIMIT {
+                let peer = longest(self.waiting().chain([packet.dst]));
+                if peer == Some(packet.dst) {
+                    self.stats.dropped_queue_full += 1;
+                    return;
+                }
+                if let Some(peer) = peer {
+                    self.drop_newest(peer);
+                }
             }
             &mut self.unicast
         };
