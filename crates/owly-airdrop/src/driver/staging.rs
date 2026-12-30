@@ -92,16 +92,26 @@ impl Staging {
     }
 
     /// Moves everything into the destination, renaming on collision, and
-    /// returns where each top-level item ended up. Staging is removed.
+    /// returns where each top-level item ended up. If one can't be moved,
+    /// none is. Staging is removed.
     pub async fn finish(mut self) -> io::Result<Vec<PathBuf>> {
         self.end_file().await?;
         let staging = self.dir.path().to_path_buf();
         let dest = self.dest.clone();
         let top = std::mem::take(&mut self.top);
         tokio::task::spawn_blocking(move || {
-            let mut moved = Vec::new();
-            for name in top {
-                moved.push(move_unique(&staging.join(&name), &dest, &name)?);
+            let mut moved: Vec<PathBuf> = Vec::new();
+            for name in &top {
+                match move_unique(&staging.join(name), &dest, name) {
+                    Ok(to) => moved.push(to),
+                    Err(e) => {
+                        // The sender hears that it failed, and may try again.
+                        for (to, name) in moved.iter().zip(&top) {
+                            let _ = std::fs::rename(to, staging.join(name));
+                        }
+                        return Err(e);
+                    }
+                }
             }
             Ok(moved)
         })
@@ -179,6 +189,18 @@ mod tests {
         );
         assert_eq!(std::fs::read(dest.path().join("d/e/f")).unwrap(), b"deep");
         assert!(!staging.exists());
+    }
+
+    #[tokio::test]
+    async fn moves_everything_or_nothing() {
+        let dest = tempfile::tempdir().unwrap();
+        let mut s = Staging::new(dest.path()).await.unwrap();
+        for name in ["a", "b", "c"] {
+            s.create_file(&path(name)).await.unwrap();
+        }
+        std::fs::remove_file(s.path().join("c")).unwrap();
+        s.finish().await.unwrap_err();
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
