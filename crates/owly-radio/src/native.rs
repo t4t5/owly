@@ -121,6 +121,7 @@ impl Air for Monitor {
                         return Ok(Received {
                             bytes: rx.frame.to_vec(),
                             rssi: rx.rssi,
+                            received_at: None,
                         });
                     }
                 }

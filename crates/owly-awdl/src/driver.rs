@@ -44,6 +44,9 @@ pub struct Received {
     pub bytes: Vec<u8>,
     /// dBm, when the radio reports it.
     pub rssi: Option<i8>,
+    /// When the radio heard the frame, if it stamps one; otherwise the driver
+    /// uses the time [`Air::recv`] returned it.
+    pub received_at: Option<Instant>,
 }
 
 /// Where the node's frames go out and the peers' come in: a radio that
@@ -222,8 +225,12 @@ struct Driver<A, N> {
 }
 
 impl<A: Air, N: Netif> Driver<A, N> {
+    fn time_at(&self, at: Instant) -> Time {
+        Time(at.saturating_duration_since(self.epoch).as_micros() as u64 + 1)
+    }
+
     fn now(&self) -> Time {
-        Time(self.epoch.elapsed().as_micros() as u64 + 1)
+        self.time_at(Instant::now())
     }
 
     fn instant(&self, t: Time) -> tokio::time::Instant {
@@ -439,7 +446,24 @@ async fn run<A: Air, N: Netif>(mut d: Driver<A, N>) -> Result<(), String> {
             r = d.air.recv() => match r {
                 Ok(rx) => {
                     let now = d.now();
-                    d.handle(Input::Frame { rx_time: now, rssi: rx.rssi, bytes: &rx.bytes });
+                    match rx.received_at {
+                        Some(at) => {
+                            let rx_time = d.time_at(at).min(now);
+                            d.handle(Input::FrameAt {
+                                now,
+                                rx_time,
+                                rssi: rx.rssi,
+                                bytes: &rx.bytes,
+                            });
+                        }
+                        None => {
+                            d.handle(Input::Frame {
+                                rx_time: now,
+                                rssi: rx.rssi,
+                                bytes: &rx.bytes,
+                            });
+                        }
+                    }
                 }
                 Err(e) => return Err(e.to_string()),
             },

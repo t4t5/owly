@@ -545,3 +545,50 @@ fn block_ack_sessions_are_accepted_only_when_asked_to() {
         assert_eq!(answered, accept);
     }
 }
+
+#[test]
+fn frame_at_aligns_sync_to_rx_time_and_services_at_now() {
+    let mut n = node(6, Presence::Fixed);
+    let s = seq(PHONE_SEQ);
+    let t = meet(&mut n, &s);
+
+    // The phone's MIF was heard 4 TU before the end of slot 8 (channel 6),
+    // and arrived at the node 2 TU later (2 TU before the end, inside the
+    // 3 TU unicast guard).
+    let rx_time = t.plus(20_000);
+    let delay = 2 * TU;
+    let now = rx_time.plus(delay);
+    let aw_slot8 = 400 + 4 * 16 + 4 * 8;
+    let mif = phone_frame(subtype::MIF, &s, aw_slot8, 4);
+
+    // Queue a unicast packet before the delayed MIF arrives.
+    let mut pkt = tcp_syn();
+    pkt.src = US;
+    pkt.dst = PHONE;
+    n.handle(Input::Outbound {
+        now: rx_time,
+        packet: pkt,
+    })
+    .for_each(drop);
+
+    let actions: Vec<Action> = n
+        .handle(Input::FrameAt {
+            now,
+            rx_time,
+            rssi: Some(-40),
+            bytes: &mif,
+        })
+        .collect();
+
+    // The clock was anchored at rx_time, so at `now` only 2 TU remain in the
+    // slot, not 4 TU.
+    assert_eq!(n.clock().next_slot_us(now), 2 * TU);
+    // Because `service` ran at `now` (inside the 3 TU end guard), the queued
+    // unicast frame was not transmitted into the closing guard.
+    assert!(
+        transmits(&actions).iter().all(|f| f.to != PHONE),
+        "transmitted unicast inside the closing guard"
+    );
+    assert_eq!(n.backlog(), 1);
+    const { assert!(UNICAST_GUARD_US > 2 * TU) };
+}

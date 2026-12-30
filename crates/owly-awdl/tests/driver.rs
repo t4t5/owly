@@ -6,12 +6,16 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owly_awdl::driver::{self, Air, Netif, Received, Running};
-use owly_awdl::frame::Frame;
+use owly_awdl::election::Election;
+use owly_awdl::frame::{self, Frame, subtype};
+use owly_awdl::sync::SLOT_TU;
+use owly_awdl::tlv::{self, Advert, HtCapabilities, Own};
 use owly_awdl::{
-    Channel, Config, Ipv6Packet, MacAddr, PeerInfo, Presence, RadioConstraints, UNICAST_QUEUE,
+    Channel, Config, Ipv6Packet, MacAddr, PeerInfo, Presence, RadioConstraints, Sequence, TU,
+    UNICAST_QUEUE,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -40,6 +44,7 @@ impl Air for MemAir {
         let _ = self.tx.send(Received {
             bytes: frame.bytes,
             rssi: Some(-40),
+            received_at: None,
         });
         Ok(())
     }
@@ -260,6 +265,7 @@ async fn unicast_groups_never_recurses_on_a_spoofed_multicast_peer() {
             to_a.send(Received {
                 bytes: frame.bytes,
                 rssi: Some(-40),
+                received_at: None,
             })
             .unwrap();
         }
@@ -334,4 +340,112 @@ async fn the_host_is_not_read_while_the_queue_is_full() {
     assert_eq!(got, (0..1000).collect::<Vec<_>>());
     a.running.stop();
     b.running.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_radio_timestamp_keeps_transport_delay_out_of_sync() {
+    let (a_tx, mut from_a) = mpsc::unbounded_channel::<Received>();
+    let (to_a, a_rx) = mpsc::unbounded_channel::<Received>();
+    let mut a = host(1, a_tx, a_rx);
+
+    let master = mac(9);
+    let seq = Sequence::fixed(Channel(6));
+    let mut election = Election::own(master);
+    election.self_metric = 600;
+    election.master_metric = 600;
+
+    let origin = Instant::now();
+    let delay = Duration::from_millis(20);
+    let feeder = tokio::spawn({
+        let to_a = to_a.clone();
+        async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(40));
+            for i in 0u32..40 {
+                ticker.tick().await;
+                let heard_at = Instant::now();
+                let elapsed_tu = (heard_at.duration_since(origin).as_micros() as u64) / TU;
+                let next_tu = (SLOT_TU - elapsed_tu % SLOT_TU) as u16;
+                let aw_counter = (elapsed_tu / 16) as u16;
+                let own = Own {
+                    addr: master,
+                    name: "master",
+                    devclass: tlv::devclass::IOS,
+                    channel: 6,
+                    master_channel: Channel(6),
+                    next_tu,
+                    aw_counter,
+                    psf_interval_tu: 110,
+                    sequence: &seq,
+                    election: &election,
+                    ht: Some(HtCapabilities::ONE_STREAM),
+                };
+                let st = if i % 2 == 0 {
+                    subtype::MIF
+                } else {
+                    subtype::PSF
+                };
+                let bytes = frame::action_frame(master, i as u16, st, 0, |out| {
+                    tlv::put_all(out, &own, st == subtype::MIF)
+                });
+                let tx = to_a.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = tx.send(Received {
+                        bytes,
+                        rssi: Some(-40),
+                        received_at: Some(heard_at),
+                    });
+                });
+            }
+        }
+    });
+
+    // Wait for node 1 to meet the master and run its first election tick (> 1 s).
+    tokio::time::timeout(Duration::from_secs(3), a.peers.wait_for(|p| p.len() == 1))
+        .await
+        .expect("node never saw master")
+        .unwrap();
+
+    let mut synced_errors_tu = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && synced_errors_tu.len() < 4 {
+        let Ok(Some(rx)) = tokio::time::timeout(Duration::from_millis(500), from_a.recv()).await
+        else {
+            break;
+        };
+        let sent_at = Instant::now();
+        let Ok(frame::Received::Action { tlvs, .. }) = frame::parse(&rx.bytes) else {
+            continue;
+        };
+        let Ok(advert) = Advert::parse(tlvs) else {
+            continue;
+        };
+        let Some(sync) = advert.sync else {
+            continue;
+        };
+        if sync.master != master {
+            continue;
+        }
+        let elapsed_us = sent_at.duration_since(origin).as_micros() as u64;
+        let expected_tu = (SLOT_TU - (elapsed_us / TU) % SLOT_TU) as i64;
+        let got_tu = sync.next_tu as i64;
+        let s = SLOT_TU as i64;
+        let err = (got_tu - expected_tu + s / 2).rem_euclid(s) - s / 2;
+        synced_errors_tu.push(err);
+    }
+
+    feeder.abort();
+    a.running.stop();
+
+    assert!(
+        !synced_errors_tu.is_empty(),
+        "node never synced to the master"
+    );
+    // Without received_at, a 20 ms delay would leave the follower ~20 TU late.
+    for err in &synced_errors_tu {
+        assert!(
+            err.abs() <= 5,
+            "sync error was {err} TU despite received_at (all: {synced_errors_tu:?})"
+        );
+    }
 }
