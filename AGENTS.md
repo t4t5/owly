@@ -12,7 +12,7 @@
 
 ## Library crates
 
-`owly-awdl`, `owly-airdrop` and `owly-radio` are public libraries for other AirDrop and AWDL projects, not only Owly's own app, so spec coverage (`docs/SPEC.md`) or new backends (`Air`, `Netif`, `Backend`) for other hardware are in scope even when nothing in Owly calls them yet. Treat additions there as public API: cite spec requirement IDs, follow the error style of sibling modules but don't collapse failures a caller would need to tell apart (such as "not this record" and "a version we don't know") into one `None`, and keep unknown versions or reserved fields visible rather than dropping them.
+`owly-awdl`, `owly-airdrop`, `owly-radio` and `owly-mt7612u` are public libraries for other AirDrop and AWDL projects, not only Owly's own app, so spec coverage (`docs/SPEC.md`) or new backends (`Air`, `Netif`, `Backend`) for other hardware are in scope even when nothing in Owly calls them yet. Treat additions there as public API: cite spec requirement IDs, follow the error style of sibling modules but don't collapse failures a caller would need to tell apart (such as "not this record" and "a version we don't know") into one `None`, and keep unknown versions or reserved fields visible rather than dropping them.
 
 ## Legacy
 

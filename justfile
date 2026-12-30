@@ -27,8 +27,8 @@ test:
 ci: check test
     # The portable crates on Windows and Android (owly-awdl with its driver),
     # the AirDrop core without a runtime, and the no_std AWDL core on ESP32-C3
-    cargo check --locked --target x86_64-pc-windows-msvc -p owly-awdl -p owly-airdrop --all-features
-    cargo check --locked --target aarch64-linux-android -p owly-awdl -p owly-airdrop --all-features
+    cargo check --locked --target x86_64-pc-windows-msvc -p owly-awdl -p owly-airdrop -p owly-mt7612u --all-features
+    cargo check --locked --target aarch64-linux-android -p owly-awdl -p owly-airdrop -p owly-mt7612u --all-features
     cargo check --locked -p owly-airdrop --no-default-features
     cargo check --locked --target riscv32imc-unknown-none-elf -p owly-awdl
     # Every in-scope MUST in docs/ has a test or a policy entry (tests/coverage.toml)
@@ -108,7 +108,7 @@ readme-preview theme="dark":
     sed -i 's|<html lang="en">|<html lang="en" data-color-mode="{{ theme }}" data-{{ theme }}-theme="{{ theme }}">|' "$out"
     xdg-open "$out"
 
-# Set the version in Cargo.toml, owly-radio's owly-awdl pin, Cargo.lock and the PKGBUILDs (pushing it releases)
+# Set the version in Cargo.toml, the radio crates' owly-awdl pins, Cargo.lock and the PKGBUILDs (pushing it releases)
 bump version:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -116,7 +116,7 @@ bump version:
     [[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $new" >&2; exit 1; }
     old=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
     sed -i "s/^version = \"$old\"$/version = \"$new\"/" Cargo.toml
-    sed -i "s/^owly-awdl = { version = \"$old\"/owly-awdl = { version = \"$new\"/" crates/owly-radio/Cargo.toml
+    sed -i "s/^owly-awdl = { version = \"$old\"/owly-awdl = { version = \"$new\"/" crates/owly-{radio,mt7612u}/Cargo.toml
     sed -i -e "s/^pkgver=.*/pkgver=$new/" -e "s/^pkgrel=.*/pkgrel=1/" packaging/arch/*/PKGBUILD
     cargo update --workspace --quiet
     echo "$old -> $new"

@@ -8,8 +8,8 @@ resolver = "3"
 # The version of everything here: the published crates, owlyd, the CLI and
 # omdrop-owl, which continues legacy's numbering so that its package
 # upgrades in place. The packages and their `v<version>` tag follow it
-# (packaging/arch), and so does owly-radio's requirement on owly-awdl, which
-# publishing needs.
+# (packaging/arch), and so do the requirements of owly-radio and owly-mt7612u
+# on owly-awdl, which publishing needs.
 version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
