@@ -45,6 +45,8 @@ const FAILURES: u32 = 3;
 /// How long the chip may leave the frames it's given lying before it's given
 /// up. On a busy channel they wait some milliseconds.
 const STUCK: Duration = ms(5000);
+/// How long cancelled transfers may take to come back.
+const CANCELLED: Duration = ms(100);
 /// How long it may take the system to notice that the dongle was pulled.
 /// Until then its transfers just fail.
 const UNPLUGGED: Duration = ms(500);
@@ -129,7 +131,16 @@ impl<U: Usb> Radio<U> {
                 return Poll::Ready(Err(e.clone()));
             }
 
-            let done = ready!(self.rx.pipe.poll_next_complete(cx));
+            let done = if self.rx.failure.is_none() {
+                ready!(self.rx.pipe.poll_next_complete(cx))
+            } else if let Some(done) = self.rx.pipe.wait_next_complete(CANCELLED) {
+                done
+            } else {
+                // The dongle was pulled, and nusb lost sight of them before
+                // the system gave them back.
+                self.rx.failure = Some(TransferError::Disconnected);
+                continue;
+            };
             if let Err(e) = done.status {
                 self.rx.fail(e);
                 continue;

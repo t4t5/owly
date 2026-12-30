@@ -2,7 +2,10 @@
 //! simulated chip in the dongle's place. They keep to nusb's own types and
 //! methods.
 
-use std::task::{Context, Poll};
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use nusb::transfer::{
@@ -12,6 +15,9 @@ use nusb::{Endpoint, Interface, MaybeFuture};
 
 use crate::Error;
 use crate::chip::{INTERFACE, endpoints};
+
+/// How long after its timeout a control request may still come back.
+const LATE: Duration = Duration::from_millis(100);
 
 /// The dongle's control endpoint, and the time.
 pub(crate) trait Usb {
@@ -107,11 +113,11 @@ impl Usb for Dongle {
     type Out = Endpoint<Bulk, Out>;
 
     fn control_in(&self, request: ControlIn, timeout: Duration) -> Result<Vec<u8>, TransferError> {
-        self.0.control_in(request, timeout).wait()
+        within(self.0.control_in(request, timeout).into_future(), timeout)
     }
 
     fn control_out(&self, request: ControlOut, timeout: Duration) -> Result<(), TransferError> {
-        self.0.control_out(request, timeout).wait()
+        within(self.0.control_out(request, timeout).into_future(), timeout)
     }
 
     fn now(&self) -> Instant {
@@ -120,6 +126,37 @@ impl Usb for Dongle {
 
     fn sleep(&self, time: Duration) {
         std::thread::sleep(time);
+    }
+}
+
+/// Waits for a control request until some time after its timeout, which is
+/// nusb's own. When the dongle is pulled, nusb can lose sight of a request
+/// that's under way, and its `wait` would never end.
+fn within<T>(
+    request: impl Future<Output = Result<T, TransferError>>,
+    timeout: Duration,
+) -> Result<T, TransferError> {
+    let waker = Arc::new(Unpark(thread::current())).into();
+    let mut request = pin!(request);
+    let until = Instant::now() + timeout + LATE;
+    loop {
+        if let Poll::Ready(result) = request.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return result;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(TransferError::Disconnected);
+        }
+        thread::park_timeout(left);
+    }
+}
+
+/// Wakes the thread that waits for a request.
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
     }
 }
 
@@ -146,5 +183,37 @@ impl<D: EndpointDirection> Pipe for Endpoint<Bulk, D> {
 
     fn clear_halt(&mut self) -> bool {
         Endpoint::clear_halt(self).wait().is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, poll_fn};
+
+    use super::*;
+
+    #[test]
+    fn a_request_that_never_comes_back_is_given_up() {
+        let since = Instant::now();
+        let lost: Result<(), _> = within(pending(), Duration::from_millis(20));
+        assert_eq!(lost, Err(TransferError::Disconnected));
+        assert!(since.elapsed() >= Duration::from_millis(20) + LATE);
+    }
+
+    #[test]
+    fn a_request_wakes_the_thread_that_waits_for_it() {
+        let since = Instant::now();
+        let mut asked = false;
+        let request = poll_fn(|cx| {
+            if asked {
+                return Poll::Ready(Ok(7));
+            }
+            asked = true;
+            let waker = cx.waker().clone();
+            thread::spawn(move || waker.wake());
+            Poll::Pending
+        });
+        assert_eq!(within(request, Duration::from_secs(60)), Ok(7));
+        assert!(since.elapsed() < Duration::from_secs(30));
     }
 }
