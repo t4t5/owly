@@ -213,6 +213,9 @@ pub const MAX_PEERS: usize = 512;
 /// later, so the host's queue isn't flooded.
 const BURST: usize = 64;
 const BURST_PAUSE_US: u64 = 500;
+/// How often to look for frames that have waited too long for one before them,
+/// at most: it takes a look at every session.
+const GAP_PAUSE_US: u64 = 5_000;
 /// The most packets in one A-MSDU.
 const AMSDU_PACKETS: usize = 8;
 /// What a peer that announces no HT capabilities is assumed to take.
@@ -499,6 +502,9 @@ impl Node {
             Ok(m) => m,
             Err(_) => {
                 self.stats.rx_malformed += 1;
+                // It isn't missing, though: nothing has to wait for it.
+                let packets = self.in_order(now, header, tid, Vec::new());
+                self.hand_on(now, header.src, packets, out);
                 return;
             }
         };
@@ -513,7 +519,7 @@ impl Node {
         // monitor hears too.
         let ours =
             |m: &Msdu| m.ethertype == 0x86dd && (m.dst == self.cfg.addr || m.dst.is_multicast());
-        let mut packets: Vec<Ipv6Packet> = msdus
+        let packets = msdus
             .into_iter()
             .filter(ours)
             .map(|m| Ipv6Packet {
@@ -522,21 +528,35 @@ impl Node {
                 data: m.payload.to_vec(),
             })
             .collect();
-        if header.dst == self.cfg.addr
-            && let Some(s) = tid.and_then(|tid| self.session(header.src, tid))
-        {
-            let mut ready = Vec::new();
-            match s.receive(header.seq, packets, now, &mut ready) {
-                Taken::InOrder => {}
-                Taken::Early => {
-                    self.stats.rx_early += 1;
-                    self.next_gap.get_or_insert(now.plus(PATIENCE_US));
-                }
-                Taken::Again => self.stats.rx_repeated += 1,
-            }
-            packets = ready;
-        }
+        let packets = self.in_order(now, header, tid, packets);
         self.hand_on(now, header.src, packets, out);
+    }
+
+    /// Takes the packets of a frame, and returns those whose turn it is: the
+    /// same ones, unless it belongs to a Block Ack session.
+    fn in_order(
+        &mut self,
+        now: Time,
+        header: &frame::Header,
+        tid: Option<u8>,
+        packets: Vec<Ipv6Packet>,
+    ) -> Vec<Ipv6Packet> {
+        if header.dst != self.cfg.addr {
+            return packets;
+        }
+        let Some(s) = tid.and_then(|tid| self.session(header.src, tid)) else {
+            return packets;
+        };
+        let mut ready = Vec::new();
+        match s.receive(header.seq, packets, now, &mut ready) {
+            Taken::HandedOn => {}
+            Taken::Early => {
+                self.stats.rx_early += 1;
+                self.next_gap.get_or_insert(now.plus(PATIENCE_US));
+            }
+            Taken::Again => self.stats.rx_repeated += 1,
+        }
+        ready
     }
 
     fn session(&mut self, peer: MacAddr, tid: u8) -> Option<&mut Reorder> {
@@ -579,7 +599,8 @@ impl Node {
             }
         }
         let sessions = self.peers.values().flat_map(|p| p.sessions.values());
-        self.next_gap = sessions.filter_map(Reorder::due).min();
+        let due = sessions.filter_map(Reorder::due).min();
+        self.next_gap = due.map(|t| t.max(now.plus(GAP_PAUSE_US)));
         self.stats.rx_gaps += late.len() as u64;
         for (peer, packets) in late {
             self.hand_on(now, peer, packets, out);

@@ -39,7 +39,9 @@ Accepting Block Ack (AWDL-15) only helps where the hardware answers A-MPDUs itse
 - the gap fills,
 - a frame past the window arrives, which moves the window,
 - a Block Ack Request says that the peer won't send the missing frames again, or
-- 100 ms have passed, as in mac80211.
+- 20 ms have passed. In recordings of an iPhone a missing frame came again within 5 ms, or not before the phone had been away from the channel for a quarter of a second. mac80211 waits 100 ms.
+
+A missing frame that comes after that is still handed on, where mac80211 drops it: TCP would have to wait until the phone sends it once more.
 
 - **Finding a receiving iPhone (DISC-5):** an iPhone's mDNS doesn't reach a Linux node's `awdl0`, so Owly's sender also tries `/Discover` at each AWDL peer while it advertises over BLE, and keeps trying until the phone wakes. `owly browse` does the same when owlyd has the radio up.
 - **Early SYNs (AWDL-18):** `owly-awdl` hands packets to the kernel's IP stack, whose SYN-ACK would wait on neighbor discovery, which AWDL doesn't carry. So it holds the SYN until the peer's neighbor entry exists.

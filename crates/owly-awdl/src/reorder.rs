@@ -5,8 +5,11 @@ use alloc::vec::Vec;
 
 use crate::{Ipv6Packet, Time};
 
-/// How long a frame waits for the ones before it, as in mac80211.
-pub(crate) const PATIENCE_US: u64 = 100_000;
+/// How long a frame waits for the ones before it. In recordings of an iPhone
+/// a missing one came again within 5 ms, or after the phone had been away from
+/// the channel for a quarter of a second, which is too long to wait. mac80211
+/// waits 100 ms.
+pub(crate) const PATIENCE_US: u64 = 20_000;
 /// Sequence numbers have 12 bits.
 const NUMBERS: u16 = 0x1000;
 /// One this far ahead or more is behind.
@@ -19,8 +22,11 @@ pub(crate) struct Reorder {
     next: u16,
     /// How many sequence numbers from there on the peer may use.
     window: usize,
-    /// Whether the peer has sent a frame of the session yet.
-    started: bool,
+    /// Which of the 64 numbers before `next` have come, the last in bit 0.
+    came: u64,
+    /// The number after one from too far back, which a peer that has begun to
+    /// count anew sends next.
+    anew: Option<u16>,
     /// What came early, from `next` on, each frame as the packets in it and
     /// when it came. The first is a gap.
     early: VecDeque<Option<(Vec<Ipv6Packet>, Time)>>,
@@ -30,21 +36,22 @@ pub(crate) struct Reorder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Taken {
     /// Handed on, along with those that waited for it.
-    InOrder,
+    HandedOn,
     /// Waits for the ones before it.
     Early,
-    /// Dropped: it has been here before, or its turn is over.
+    /// Dropped: it has come before.
     Again,
 }
 
 impl Reorder {
     /// A session as it was agreed: the first sequence number in it, and the
-    /// size of its window.
+    /// size of its window, up to 64.
     pub fn new(start: u16, window: u16) -> Reorder {
         Reorder {
             next: start % NUMBERS,
-            window: window.into(),
-            started: false,
+            window: window.min(64).into(),
+            came: 0,
+            anew: None,
             early: VecDeque::new(),
         }
     }
@@ -59,20 +66,31 @@ impl Reorder {
     ) -> Taken {
         let ahead = self.ahead(seq);
         if ahead >= HALF {
-            if !self.started {
-                // Sent before the session began.
+            let back = usize::from(NUMBERS) - ahead;
+            if back <= self.window {
+                let bit = 1 << (back - 1);
+                if self.came & bit != 0 {
+                    return Taken::Again;
+                }
+                // The rest went on without it, or it's from before the
+                // session. TCP can still use it.
+                self.came |= bit;
                 out.extend(packets);
-                return Taken::InOrder;
+                return Taken::HandedOn;
             }
-            if usize::from(NUMBERS) - ahead <= self.window {
-                return Taken::Again;
+            // Further back than a peer can repeat a frame. It has begun to
+            // count anew if the next number follows. A single one may be
+            // stray, or somebody else's.
+            if self.anew != Some(seq) {
+                self.anew = Some((seq + 1) % NUMBERS);
+                out.extend(packets);
+                return Taken::HandedOn;
             }
-            // Further back than a peer can repeat a frame: it has begun to
-            // count anew.
             self.end(out);
             self.next = seq;
+            self.came = 1;
         }
-        self.started = true;
+        self.anew = None;
         // A frame past the window becomes the last one in it.
         self.advance((self.ahead(seq) + 1).saturating_sub(self.window), out);
         let place = self.ahead(seq);
@@ -85,7 +103,7 @@ impl Reorder {
         self.early[place] = Some((packets, now));
         self.advance(0, out);
         if place == 0 {
-            Taken::InOrder
+            Taken::HandedOn
         } else {
             Taken::Early
         }
@@ -133,8 +151,10 @@ impl Reorder {
     fn advance(&mut self, count: usize, out: &mut Vec<Ipv6Packet>) {
         let mut left = count;
         while left > 0 || matches!(self.early.front(), Some(Some(_))) {
+            self.came <<= 1;
             if let Some(Some((packets, _))) = self.early.pop_front() {
                 out.extend(packets);
+                self.came |= 1;
             }
             self.next = (self.next + 1) % NUMBERS;
             left = left.saturating_sub(1);
@@ -179,18 +199,18 @@ mod tests {
     #[test]
     fn what_comes_after_a_gap_waits_for_it() {
         let mut r = Reorder::new(100, 64);
-        assert_eq!(take(&mut r, 100), (Taken::InOrder, vec![100]));
+        assert_eq!(take(&mut r, 100), (Taken::HandedOn, vec![100]));
         assert_eq!(take(&mut r, 102), (Taken::Early, vec![]));
         assert_eq!(take(&mut r, 105), (Taken::Early, vec![]));
         assert_eq!(take(&mut r, 103), (Taken::Early, vec![]));
-        assert_eq!(take(&mut r, 101), (Taken::InOrder, vec![101, 102, 103]));
-        assert_eq!(take(&mut r, 104), (Taken::InOrder, vec![104, 105]));
+        assert_eq!(take(&mut r, 101), (Taken::HandedOn, vec![101, 102, 103]));
+        assert_eq!(take(&mut r, 104), (Taken::HandedOn, vec![104, 105]));
         assert_eq!(r.due(), None);
         // And what comes again is dropped, handed on or not.
         assert_eq!(take(&mut r, 105), (Taken::Again, vec![]));
         assert_eq!(take(&mut r, 107), (Taken::Early, vec![]));
         assert_eq!(take(&mut r, 107), (Taken::Again, vec![]));
-        assert_eq!(take(&mut r, 106), (Taken::InOrder, vec![106, 107]));
+        assert_eq!(take(&mut r, 106), (Taken::HandedOn, vec![106, 107]));
     }
 
     // spec: OWLY-3
@@ -201,12 +221,65 @@ mod tests {
         assert_eq!(take(&mut r, 3), (Taken::Early, vec![]));
         // The window is now 1 to 4, which are there but for 2.
         assert_eq!(take(&mut r, 4), (Taken::Early, vec![1]));
-        assert_eq!(take(&mut r, 0), (Taken::Again, vec![]));
-        assert_eq!(take(&mut r, 2), (Taken::InOrder, vec![2, 3, 4]));
+        assert_eq!(take(&mut r, 2), (Taken::HandedOn, vec![2, 3, 4]));
         // Far past it, all that waited goes on.
         assert_eq!(take(&mut r, 6), (Taken::Early, vec![]));
         assert_eq!(take(&mut r, 1000), (Taken::Early, vec![6]));
-        assert_eq!(take(&mut r, 997), (Taken::InOrder, vec![997]));
+        assert_eq!(take(&mut r, 997), (Taken::HandedOn, vec![997]));
+    }
+
+    // spec: OWLY-3
+    #[test]
+    fn a_frame_that_was_given_up_on_still_goes_on() {
+        let mut r = Reorder::new(100, 64);
+        let mut out = Vec::new();
+        for seq in [101, 103] {
+            take(&mut r, seq);
+        }
+        assert!(r.expire(T.plus(PATIENCE_US + 103), &mut out));
+        assert_eq!(numbers(&mut out), [101, 103]);
+        assert_eq!(take(&mut r, 102), (Taken::HandedOn, vec![102]));
+        assert_eq!(take(&mut r, 104), (Taken::HandedOn, vec![104]));
+        assert_eq!(take(&mut r, 100), (Taken::HandedOn, vec![100]));
+        for seq in 100..105 {
+            assert_eq!(take(&mut r, seq), (Taken::Again, vec![]));
+        }
+        // The window moved on without 106, and a request without 200.
+        take(&mut r, 105);
+        assert_eq!(take(&mut r, 106 + 64), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 106), (Taken::HandedOn, vec![106]));
+        r.skip_to(201, &mut out);
+        assert_eq!(numbers(&mut out), [170]);
+        assert_eq!(take(&mut r, 200), (Taken::HandedOn, vec![200]));
+    }
+
+    /// Anybody can send a frame in the peer's name. It may take the place of
+    /// one, but not of more.
+    #[test]
+    fn a_forged_number_costs_one_frame_at_most() {
+        for forged in [0, 20, 101, 163, 164, 227, 1000, 2147, 2148, 4000] {
+            let mut r = Reorder::new(0, 64);
+            for seq in 0..100 {
+                take(&mut r, seq);
+            }
+            let mut out = Vec::new();
+            r.receive(forged, vec![], T, &mut out);
+            for seq in 100..400 {
+                r.receive(seq, packets(seq), T, &mut out);
+            }
+            r.end(&mut out);
+            let mut got = numbers(&mut out);
+            got.sort();
+            let rest = (100..400).filter(|n| *n != forged);
+            assert!(got.into_iter().eq(rest), "{forged}");
+            // And a request in its name costs nothing.
+            r.skip_to((forged + 400) % NUMBERS, &mut out);
+            for seq in 400..700 {
+                r.receive(seq, packets(seq), T, &mut out);
+            }
+            r.end(&mut out);
+            assert_eq!(out.len(), 300, "{forged}");
+        }
     }
 
     // spec: OWLY-3
@@ -223,39 +296,38 @@ mod tests {
         assert_eq!(numbers(&mut out), []);
         r.skip_to(15, &mut out);
         assert_eq!(numbers(&mut out), [15, 16]);
-        assert_eq!(take(&mut r, 17), (Taken::InOrder, vec![17]));
+        assert_eq!(take(&mut r, 17), (Taken::HandedOn, vec![17]));
     }
 
     // spec: OWLY-3
     #[test]
-    fn nothing_waits_for_longer_than_a_tenth_of_a_second() {
+    fn nothing_waits_for_longer_than_a_fiftieth_of_a_second() {
         let mut r = Reorder::new(0, 64);
         for seq in [1, 5, 3] {
             take(&mut r, seq);
         }
         let mut out = Vec::new();
-        assert_eq!(r.due(), Some(T.plus(100_001)));
-        assert!(!r.expire(T.plus(100_000), &mut out));
-        assert!(r.expire(T.plus(100_001), &mut out));
+        assert_eq!(r.due(), Some(T.plus(20_001)));
+        assert!(!r.expire(T.plus(20_000), &mut out));
+        assert!(r.expire(T.plus(20_001), &mut out));
         assert_eq!(numbers(&mut out), [1]);
         // 3 came last, but 5 can't go before it.
-        assert_eq!(r.due(), Some(T.plus(100_003)));
-        assert!(r.expire(T.plus(100_005), &mut out));
+        assert_eq!(r.due(), Some(T.plus(20_003)));
+        assert!(r.expire(T.plus(20_005), &mut out));
         assert_eq!(numbers(&mut out), [3, 5]);
         assert_eq!(r.due(), None);
-        assert_eq!(take(&mut r, 4), (Taken::Again, vec![]));
-        assert_eq!(take(&mut r, 6), (Taken::InOrder, vec![6]));
+        assert_eq!(take(&mut r, 6), (Taken::HandedOn, vec![6]));
     }
 
     #[test]
     fn frames_from_before_the_session_go_on() {
         let mut r = Reorder::new(2, 64);
-        assert_eq!(take(&mut r, 1), (Taken::InOrder, vec![1]));
-        assert_eq!(take(&mut r, 3000), (Taken::InOrder, vec![3000]));
+        assert_eq!(take(&mut r, 1), (Taken::HandedOn, vec![1]));
+        assert_eq!(take(&mut r, 3000), (Taken::HandedOn, vec![3000]));
         assert_eq!(take(&mut r, 3), (Taken::Early, vec![]));
-        // Not after it has begun.
+        assert_eq!(take(&mut r, 0), (Taken::HandedOn, vec![0]));
         assert_eq!(take(&mut r, 1), (Taken::Again, vec![]));
-        assert_eq!(take(&mut r, 2), (Taken::InOrder, vec![2, 3]));
+        assert_eq!(take(&mut r, 2), (Taken::HandedOn, vec![2, 3]));
     }
 
     #[test]
@@ -263,9 +335,16 @@ mod tests {
         let mut r = Reorder::new(1000, 64);
         take(&mut r, 1000);
         take(&mut r, 1002);
-        assert_eq!(take(&mut r, 1001 - 64), (Taken::Again, vec![]));
-        assert_eq!(take(&mut r, 1001 - 65), (Taken::InOrder, vec![1002, 936]));
-        assert_eq!(take(&mut r, 937), (Taken::InOrder, vec![937]));
+        // One alone changes nothing, nor do two that don't follow each other.
+        for old in [500, 502, 500] {
+            assert_eq!(take(&mut r, old), (Taken::HandedOn, vec![old]));
+        }
+        assert_eq!(take(&mut r, 1003), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 501), (Taken::HandedOn, vec![501]));
+        assert_eq!(take(&mut r, 502), (Taken::HandedOn, vec![1002, 1003, 502]));
+        assert_eq!(take(&mut r, 501), (Taken::Again, vec![]));
+        assert_eq!(take(&mut r, 504), (Taken::Early, vec![]));
+        assert_eq!(take(&mut r, 503), (Taken::HandedOn, vec![503, 504]));
     }
 
     /// A sender with a window of 64 whose radio loses every third frame, over

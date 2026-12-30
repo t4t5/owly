@@ -596,7 +596,7 @@ fn a_sessions_frames_reach_the_stack_in_order() {
 
 // spec: OWLY-3
 #[test]
-fn a_missing_frame_holds_up_the_rest_for_a_tenth_of_a_second() {
+fn a_missing_frame_holds_up_the_rest_for_a_fiftieth_of_a_second() {
     let (mut n, now) = in_a_session();
     feed(&mut n, now, &numbered(101, 0));
     let mut at = now;
@@ -611,9 +611,22 @@ fn a_missing_frame_holds_up_the_rest_for_a_tenth_of_a_second() {
         };
         at = *next;
     };
-    assert_eq!((late, at), (vec![101], now.plus(100_000)));
+    assert_eq!((late, at), (vec![101], now.plus(20_000)));
     assert_eq!(n.stats().rx_gaps, 1);
     assert_eq!(delivered(&feed(&mut n, at, &numbered(102, 0))), [102]);
+    // It was only late. A phone can leave the channel before it sends it.
+    let back = now.plus(268_000);
+    assert_eq!(delivered(&feed(&mut n, back, &numbered(100, 0))), [100]);
+    assert_eq!(delivered(&feed(&mut n, back, &numbered(100, 0))), []);
+}
+
+#[test]
+fn nothing_waits_for_a_frame_that_cannot_be_read() {
+    let (mut n, now) = in_a_session();
+    let parts = [&[0x60][..]; 17];
+    feed(&mut n, now, &frame::amsdu_frame(PHONE, US, 100, 0, &parts));
+    assert_eq!(n.stats().rx_malformed, 1);
+    assert_eq!(delivered(&feed(&mut n, now, &numbered(101, 0))), [101]);
 }
 
 // spec: OWLY-3

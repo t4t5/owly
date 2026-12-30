@@ -68,7 +68,8 @@ impl Filter {
                 Some(out)
             }
             Received::AddBaRequest { header, .. } | Received::DelBa { header, .. }
-                if self.listed(header.src) || self.listed(header.dst) =>
+                if header.bssid == BSSID
+                    && (self.listed(header.src) || self.listed(header.dst)) =>
             {
                 Some(out)
             }
@@ -432,6 +433,15 @@ mod tests {
         let mut ap = frame::data_frame(PHONE, US, 1, 1, &[0x60]);
         ap[16] = 0x10;
         assert_eq!(f.apply(&ap), None, "an AP's frame");
+        // A Block Ack request and a DELBA, from a node and from an AP.
+        for rest in [&[3, 0, 1, 2, 0x10, 0, 0, 0, 0][..], &[3, 2, 0, 8, 1, 0]] {
+            let mut action = Vec::new();
+            frame::put_header(&mut action, fc::ACTION, US, PHONE, 1);
+            action.extend_from_slice(rest);
+            assert!(f.apply(&action).is_some());
+            action[16] = 0x10;
+            assert_eq!(f.apply(&action), None, "an AP's frame");
+        }
         let mut ack = vec![0xd4, 0, 0, 0];
         ack.extend_from_slice(&US.0);
         assert!(f.apply(&ack).is_some());
