@@ -40,7 +40,8 @@ pub enum Error {
     Unplugged,
     /// While the dongle ran, transfers for `what`, receiving or sending,
     /// kept failing. [`TransferError::Disconnected`] means that somebody else
-    /// took the dongle, which Linux lets them.
+    /// took the dongle, which Linux lets them, or that the system slept. Then
+    /// opening it again helps.
     Failed {
         what: &'static str,
         source: TransferError,
@@ -52,6 +53,17 @@ pub enum Error {
 /// What to do about a chip that doesn't start. Neither closing the device nor
 /// a USB reset brings one back that hangs.
 const REPLUG: &str = "unplugging the dongle and plugging it in again usually helps";
+
+/// What else to say about a failed transfer, if anything.
+fn advice(source: TransferError, otherwise: &str) -> &str {
+    // ENOMEM. The limit is for the transfers of all devices together.
+    let linux = cfg!(any(target_os = "linux", target_os = "android"));
+    if linux && source == TransferError::Unknown(12) {
+        "; the memory for USB transfers is used up, see usbcore's usbfs_memory_mb"
+    } else {
+        otherwise
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -67,14 +79,16 @@ impl fmt::Display for Error {
             }
             Error::Usb { step, source } => write!(f, "MT7612U: {step}: {source}"),
             Error::Start { step, source } => {
-                write!(f, "the MT7612U didn't start: {step}: {source}; {REPLUG}")
+                write!(f, "the MT7612U didn't start: {step}: {source}")?;
+                f.write_str(advice(*source, &format!("; {REPLUG}")))
             }
             Error::TimedOut { step } => {
                 write!(f, "the MT7612U didn't start: {step}: timed out; {REPLUG}")
             }
             Error::Unplugged => f.write_str("the MT7612U was unplugged"),
             Error::Failed { what, source } => {
-                write!(f, "the MT7612U stopped {what}: {source}")
+                write!(f, "the MT7612U stopped {what}: {source}")?;
+                f.write_str(advice(*source, ""))
             }
             Error::Stuck => write!(f, "the MT7612U takes no more frames to send; {REPLUG}"),
         }
