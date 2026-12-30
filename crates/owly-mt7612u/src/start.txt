@@ -14,8 +14,8 @@
 # the one in sim.rs. A line that's changed by hand gets a + until that was done
 # again.
 
-+wr 1004=3f77df12
-+cw 9018=32b8a5ca
++wr 134c=03710000 1004=3f77df12
++cw 9018=32b8a5ca 9018=32b8a5ca 9018=32b0a5ca
 wr 0080=a0c40097 0080=a0c40093 0080=a0c40093
 cw 0148=c3afcc57 0148=d380fc57 0148=d080fc57 0148=df80fc57 0148=df80f000
 cw 1204=b6253e00 0080=7b865a93 0064=eae38673 0130=55bffced 0130=55bffcff

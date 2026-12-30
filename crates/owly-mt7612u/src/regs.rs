@@ -42,9 +42,11 @@ pub const MTCMOS_STATE_UP: u32 = 1 << 28;
 pub const USB_U3DMA_CFG: u32 = CFG | 0x9018;
 pub const RX_BULK_AGG_TOUT: u32 = bits(0, 8);
 pub const RX_DROP_OR_PAD: u32 = 1 << 18;
+pub const TX_CLR: u32 = 1 << 19;
 pub const RX_BULK_AGG_EN: u32 = 1 << 21;
 pub const RX_BULK_EN: u32 = 1 << 22;
 pub const TX_BULK_EN: u32 = 1 << 23;
+pub const TX_BUSY: u32 = 1 << 31;
 
 pub const WPDMA_GLO_CFG: u32 = 0x0208;
 pub const TX_DMA_BUSY: u32 = 1 << 1;
@@ -77,6 +79,13 @@ pub const TX_CPU_FROM_FCE_BASE_PTR: u32 = 0x09a0;
 pub const TX_CPU_FROM_FCE_MAX_COUNT: u32 = 0x09a4;
 pub const TX_CPU_FROM_FCE_CPU_DESC_IDX: u32 = 0x09a8;
 pub const FCE_PDMA_GLOBAL_CONF: u32 = 0x09c4;
+/// How much of the chip's memory frames to send take, with the bits that count.
+/// The kernel has no names for them.
+pub const TX_PAGES: [(u32, u32); 3] = [
+    (0x0438, 0xffff_ffff),
+    (0x0a30, 0x0000_00ff),
+    (0x0a34, 0xff00_ff00),
+];
 pub const PAUSE_ENABLE_CONTROL1: u32 = 0x0a38;
 pub const FCE_SKIP_FS: u32 = 0x0a6c;
 
@@ -138,6 +147,7 @@ pub const TXOP_CTRL_CFG: u32 = 0x1340;
 pub const TX_RTS_CFG: u32 = 0x1344;
 pub const TX_TIMEOUT_CFG: u32 = 0x1348;
 pub const TX_RETRY_CFG: u32 = 0x134c;
+pub const RETRY_LIMITS: u32 = bits(0, 16);
 pub const TX_LINK_CFG: u32 = 0x1350;
 pub const TX_CFACK_EN: u32 = 1 << 12;
 pub const VHT_HT_FBK_CFG1: u32 = 0x1358;

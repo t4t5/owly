@@ -15,8 +15,9 @@
 //! here, in `mcu.rs` and in `phy.rs`. `start.txt` holds it to that. These
 //! differences are meant:
 //!
-//! - A chip that still runs is stopped first, see [`Chip::quiet`]. The kernel
-//!   resets the USB device instead.
+//! - A chip that still runs is stopped first, and emptied, see
+//!   [`Chip::quiet`]. The kernel resets the USB device instead, which Windows
+//!   has no way to ask for.
 //! - What the kernel writes several times over gets its last value at once,
 //!   such as the addresses, for which it begins with the EEPROM's, the tables
 //!   of BSSIDs and keys, and the power.
@@ -56,6 +57,11 @@ use crate::usb::Usb;
 /// action frames are. The filter has no say in what the chip answers by
 /// itself: that's up to `AUTO_RSP_CFG` and its address.
 const RX_FILTER: u32 = 0x0001_7f97;
+
+/// How long a chip somebody left running may take to send what it holds. It has
+/// room for some 80 long frames, which take 160 ms at 6 Mbit/s if the channel
+/// is free.
+const DRAIN_TIME: Duration = ms(600);
 
 /// What the kernel says it copied from MediaTek's reference source.
 const MAC_SETTINGS: &[(u32, u32)] = &[
@@ -138,7 +144,7 @@ impl<U: Usb> Chip<U> {
     /// doesn't when the dongle is taken from it, and a chip that was reset
     /// while it received may not start again until it's unplugged. `take`
     /// takes the frames it still has.
-    pub fn quiet(&mut self, take: impl FnMut()) -> Result<(), Error> {
+    pub fn quiet(&mut self, mut take: impl FnMut()) -> Result<(), Error> {
         self.step = "stopping the chip";
         // Has an answer nobody waited for come in long before the first
         // command, which could otherwise take it for its own.
@@ -147,10 +153,54 @@ impl<U: Usb> Chip<U> {
         if self.read(WLAN_FUN_CTRL)? & WLAN_EN == 0 || !up(self.read(MAC_CSR0)?) {
             return Ok(());
         }
-        if !self.stop_mac(ms(100), take)? {
+        // Whoever had it may have stopped it with frames in it, or have been
+        // killed over them. They outlast the reset. The chip then takes no
+        // firmware, or it starts and first sends them all, on whatever channel
+        // it is by then, and hears next to nothing for seconds.
+        if !self.holds_nothing()? {
+            tracing::debug!("the MT7612U still has frames to send");
+            self.set(MAC_SYS_CTRL, ENABLE_TX)?;
+        }
+        if !self.drain(DRAIN_TIME, || {
+            take();
+            false
+        })? || !self.stop_mac(ms(100), &mut take)?
+        {
             tracing::debug!("the MT7612U is still busy, and is reset all the same");
         }
-        self.clear(USB_U3DMA_CFG, RX_BULK_EN)
+        self.clear(USB_U3DMA_CFG, RX_BULK_EN)?;
+        // Half a transfer may be left, whose other half never comes.
+        self.set(USB_U3DMA_CFG, TX_CLR)?;
+        self.usb.sleep(ms(5));
+        self.clear(USB_U3DMA_CFG, TX_CLR)
+    }
+
+    /// Whether every frame the chip was given has been sent.
+    pub fn holds_nothing(&self) -> Result<bool, Error> {
+        for (register, counts) in TX_PAGES {
+            if self.read(register)? & counts != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(self.read(USB_U3DMA_CFG)? & TX_BUSY == 0)
+    }
+
+    /// Has the chip send what it holds, before it's stopped: each frame once,
+    /// since 32 tries of a long one take 60 ms. A start sets the limits again.
+    /// Says whether it was done within `limit`. `more` says whether some are
+    /// still on their way to it, and takes the frames it has received.
+    pub fn drain(&self, limit: Duration, mut more: impl FnMut() -> bool) -> Result<bool, Error> {
+        self.clear(TX_RETRY_CFG, RETRY_LIMITS)?;
+        let until = self.usb.now() + limit;
+        loop {
+            if !more() && self.holds_nothing()? {
+                return Ok(true);
+            }
+            if self.usb.now() >= until {
+                return Ok(false);
+            }
+            self.usb.sleep(ms(1));
+        }
     }
 
     /// Stops sending and receiving. Says whether the chip was done with it

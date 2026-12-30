@@ -37,6 +37,12 @@ pub struct State {
     pub stuck: HashMap<u32, u32>,
     pub patch_runs: bool,
     pub firmware_runs: bool,
+    /// The frames the chip still has to send. While it may, one is gone each
+    /// time somebody asks.
+    pub holds: u32,
+    /// It got the first half of a transfer only. It takes no firmware with
+    /// that in it, nor with frames.
+    pub half: bool,
 
     /// Everything the driver did but wait, a line each.
     pub trace: Vec<String>,
@@ -108,6 +114,8 @@ impl Sim {
             stuck: HashMap::new(),
             patch_runs: false,
             firmware_runs: false,
+            holds: 0,
+            half: false,
             trace: Vec::new(),
             transfers: 0,
             fail: None,
@@ -216,6 +224,7 @@ impl State {
             gone = Some(TransferError::Unknown(16));
         }
         let returns = self.returns;
+        let jammed = !self.firmware_runs && (self.holds > 0 || self.half);
         let endpoint = self.endpoint(address);
         let next = endpoint.queue.iter().position(|(_, done)| done.is_none())?;
         if let Some(e) = gone {
@@ -243,6 +252,7 @@ impl State {
                 let (_, content) = chip?;
                 buffer.extend_from_slice(&content.unwrap());
             }
+            COMMANDS if jammed => return None,
             COMMANDS => {
                 let message = buffer.to_vec();
                 match self.transfer(Duration::ZERO) {
@@ -280,6 +290,14 @@ impl State {
             0x0000 | 0x1000 => 0x7612_0044,
             // The DMA engine is never busy.
             0x0208 => value & !0xa,
+            0x0438 => {
+                if self.registers.get(&0x1004).is_some_and(|v| v & 4 != 0) {
+                    self.holds = self.holds.saturating_sub(1);
+                }
+                self.holds << 16
+            }
+            0x0a30 => value & !0xff,
+            0x0a34 => value & !0xff00_ff00,
             0x0708 => value & !1 | u32::from(self.patch_runs),
             0x0730 => value & !1 | u32::from(self.firmware_runs),
             // The MAC is, until it's rid of its frames.
@@ -392,6 +410,9 @@ impl Usb for Sim {
                 let word = u32::from_le_bytes(data.try_into().unwrap());
                 state.trace.push(format!("cw {addr:08x} {word:08x}"));
                 state.config.insert(addr, word);
+                if addr == 0x9018 && word & 1 << 19 != 0 && state.holds == 0 {
+                    state.half = false;
+                }
             }
             0x42 if index & 2 == 0 => {
                 state.fce.insert(index, value.into());

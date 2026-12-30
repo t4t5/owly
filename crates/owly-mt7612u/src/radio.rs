@@ -19,8 +19,10 @@ use crate::{Error, Options};
 /// The longest a start may take, whatever goes wrong. A good one takes about a
 /// second.
 const START_TIME: Duration = ms(5000);
-/// The longest it may take to stop the chip.
+/// The longest it may take to stop the chip, and how much of that it has to
+/// send what it holds.
 const STOP_TIME: Duration = ms(300);
+const DRAIN_TIME: Duration = ms(200);
 
 /// How many transfers wait for frames, each for one. The fastest a peer sends
 /// is 150 Mbit/s, one stream being all that owly announces: in 20 ms, which
@@ -244,11 +246,16 @@ impl<U: Usb> Radio<U> {
 
 impl<U: Usb> Drop for Radio<U> {
     /// Stops the chip, which would go on acknowledging frames otherwise. Its
-    /// firmware keeps running, and the endpoints cancel what's still queued.
+    /// firmware keeps running. Frames under way still go out: any that are left
+    /// in the chip are in the way of its next start.
     fn drop(&mut self) {
-        self.best_effort.pipe.cancel_all();
-        self.voice.pipe.cancel_all();
-        let Radio { chip, rx, .. } = self;
+        let Radio {
+            chip,
+            rx,
+            best_effort,
+            voice,
+            ..
+        } = self;
         chip.deadline = chip.usb.now() + STOP_TIME;
         // Somebody else may have the dongle by now, another `Radio` in this
         // one's place for example. Our requests would still get through and
@@ -256,7 +263,19 @@ impl<U: Usb> Drop for Radio<U> {
         if chip.answer(Duration::ZERO).is_err() {
             return;
         }
-        match chip.stop_mac(STOP_TIME, || rx.discard()) {
+        let now = chip.usb.now();
+        let empty = chip.drain(DRAIN_TIME, || {
+            rx.discard();
+            best_effort.collect(now);
+            voice.collect(now);
+            best_effort.pipe.pending() + voice.pipe.pending() > 0
+        });
+        best_effort.pipe.cancel_all();
+        voice.pipe.cancel_all();
+        if !matches!(empty, Ok(true)) {
+            tracing::debug!("the MT7612U still has frames to send");
+        }
+        match chip.stop_mac(STOP_TIME - DRAIN_TIME, || rx.discard()) {
             Ok(true) => {}
             Err(Error::Start { source, .. }) => {
                 tracing::debug!("couldn't stop the MT7612U: {source}");

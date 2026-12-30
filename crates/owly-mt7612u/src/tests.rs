@@ -183,6 +183,27 @@ fn a_running_chip_is_stopped_first() {
     assert!(poll(&mut radio).is_pending());
 }
 
+#[test]
+fn a_chip_with_something_left_to_send_is_emptied() {
+    // It may still be sending, or have been stopped in the middle of it.
+    for control in [0, 0xc] {
+        for (holds, half) in [(9, false), (0, true), (9, true)] {
+            let sim = Sim::new();
+            sim.state().registers.insert(0x0080, 1);
+            sim.state().registers.insert(0x1004, control);
+            sim.state().holds = holds;
+            sim.state().half = half;
+            assert!(start(&sim).is_ok(), "{control:x}, {holds}, {half}");
+            assert_eq!(sim.state().holds, 0);
+        }
+    }
+    // One that never gets rid of them is reset all the same.
+    let sim = Sim::new();
+    sim.state().registers.insert(0x0080, 1);
+    sim.state().stuck.insert(0x0438, 0x00ed_0000);
+    assert!(start(&sim).is_ok());
+}
+
 /// Has a start fail from each of its transfers on.
 fn fails_from_each_transfer_on(e: TransferError) {
     let (sim, _radio) = running();
@@ -799,10 +820,27 @@ fn dropping_it_stops_the_chip() {
         if !pulled {
             assert_eq!(state.registers[&0x1004] & 0xc, 0);
             // That's all: the firmware goes on.
-            let written = |line: &&String| line[..2] != *"rr";
-            assert_eq!(state.trace[done..].iter().filter(written).count(), 1);
+            let written = |line: &&String| !["rr", "cr"].contains(&&line[..2]);
+            let written: Vec<_> = state.trace[done..].iter().filter(written).collect();
+            assert_eq!(written, ["wr 0000134c 47f00000", "wr 00001004 00000000"]);
         }
     }
+}
+
+#[test]
+fn what_it_was_given_is_sent_before_it_stops() {
+    let (sim, mut radio) = running();
+    for n in 0..6 {
+        radio.send(frame(false, n)).unwrap();
+        radio.send(frame(true, n)).unwrap();
+    }
+    sim.state().holds = 12;
+    let now = sim.state().now;
+    drop(radio);
+    let state = sim.state();
+    assert_eq!((state.sent.len(), state.holds), (12, 0));
+    assert_eq!(state.registers[&0x1004] & 0xc, 0);
+    assert!(state.now - now < ms(50));
 }
 
 #[test]
