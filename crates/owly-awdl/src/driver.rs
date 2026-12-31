@@ -22,10 +22,8 @@ use std::vec::Vec;
 use tokio::sync::watch;
 
 use crate::frame::Frame;
-use crate::node::longest;
-use crate::{
-    Action, Config, Input, Ipv6Packet, MacAddr, Node, PeerInfo, Time, UNICAST_LIMIT, UNICAST_QUEUE,
-};
+use crate::queue::{Addressed, Queue};
+use crate::{Action, Config, Input, Ipv6Packet, MacAddr, Node, PeerInfo, Time, UNICAST_QUEUE};
 
 /// Unicast the radio couldn't take is kept for its peer's next slot, as
 /// legacy kept it (patch `owl-07`: dropped, 8383 frames in one 34 MB receive
@@ -41,9 +39,6 @@ const RETRY_PAUSE: Duration = Duration::from_micros(500);
 const STATS_EVERY: Duration = Duration::from_secs(10);
 /// How long after its last packet a peer still counts as talking to us.
 const TALKING_US: u64 = 2_000_000;
-/// The next header of ICMPv6, and where it is in an IPv6 packet.
-const ICMPV6: u8 = 58;
-const NEXT_HEADER: usize = 6;
 
 /// A frame heard on the air.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +139,7 @@ where
                 netif,
                 peers,
                 stopped,
-                unicast: VecDeque::new(),
+                unicast: Queue::default(),
                 multicast: VecDeque::new(),
                 talking: Vec::new(),
                 full: false,
@@ -209,8 +204,12 @@ struct TxStats {
     /// Frames given up on: action frames at once, others when their peer
     /// went or their time ran out.
     dropped: u64,
-    /// Packets dropped here because too many waited for their peer.
-    crowded: u64,
+}
+
+impl Addressed for (Time, Frame) {
+    fn to(&self) -> MacAddr {
+        self.1.to
+    }
 }
 
 struct Driver<A, N> {
@@ -221,7 +220,7 @@ struct Driver<A, N> {
     peers: watch::Sender<Vec<PeerInfo>>,
     stopped: watch::Receiver<bool>,
     /// Data frames the radio had no room for, with when the node sent them.
-    unicast: VecDeque<(Time, Frame)>,
+    unicast: Queue<(Time, Frame)>,
     multicast: VecDeque<(Time, Frame)>,
     /// Peers that sent us something other than ICMPv6, and when last.
     talking: Vec<(MacAddr, Time)>,
@@ -318,20 +317,26 @@ impl<A: Air, N: Netif> Driver<A, N> {
             }
             return;
         }
-        let queue = if frame.to.is_multicast() {
-            &mut self.multicast
-        } else {
-            &mut self.unicast
+        let group = frame.to.is_multicast();
+        // In order behind those already waiting.
+        let behind = match group {
+            true => !self.multicast.is_empty(),
+            false => !self.unicast.is_empty(),
         };
-        if !queue.is_empty() {
-            // In order behind those already waiting.
-            queue.push_back((at, frame));
-            return;
-        }
-        if let Err(frame) = self.air.send(frame) {
-            self.full = true;
-            self.tx.again += 1;
-            queue.push_back((at, frame));
+        let frame = match behind {
+            true => frame,
+            false => match self.air.send(frame) {
+                Ok(()) => return,
+                Err(frame) => {
+                    self.full = true;
+                    self.tx.again += 1;
+                    frame
+                }
+            },
+        };
+        match group {
+            true => self.multicast.push_back((at, frame)),
+            false => self.unicast.push_back((at, frame)),
         }
     }
 
@@ -354,8 +359,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
             }
         }
         // Unicast waits for its peer's next slot, in order for each peer.
-        let mut kept = VecDeque::new();
-        while let Some((at, frame)) = self.unicast.pop_front() {
+        for (at, frame) in self.unicast.take() {
             match self.node.send_wait(frame.to, now) {
                 None => self.tx.dropped += 1,
                 Some(_) if now.since(at) > UNICAST_HOLD_US => self.tx.dropped += 1,
@@ -363,13 +367,12 @@ impl<A: Air, N: Netif> Driver<A, N> {
                     if let Err(frame) = self.air.send(frame) {
                         self.full = true;
                         self.tx.again += 1;
-                        kept.push_back((at, frame));
+                        self.unicast.push_back((at, frame));
                     }
                 }
-                Some(_) => kept.push_back((at, frame)),
+                Some(_) => self.unicast.push_back((at, frame)),
             }
         }
-        self.unicast = kept;
     }
 
     /// When to try the frames waiting again, if any are.
@@ -381,8 +384,8 @@ impl<A: Air, N: Netif> Driver<A, N> {
         // A peer that's gone (no wait) has its frames dropped at once.
         let wait = self
             .unicast
-            .iter()
-            .map(|(_, f)| self.node.send_wait(f.to, now).unwrap_or(0))
+            .peers()
+            .map(|to| self.node.send_wait(to, now).unwrap_or(0))
             .min()?;
         Some(self.instant(now.plus(wait.max(1))))
     }
@@ -390,7 +393,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
     /// Remembers who talks to us. An echo request doesn't count: anybody may
     /// send those all day, and losing an answer harms nobody.
     fn note_talking(&mut self, packet: &Ipv6Packet) {
-        if packet.dst.is_multicast() || packet.data.get(NEXT_HEADER) == Some(&ICMPV6) {
+        if packet.dst.is_multicast() || packet.is_icmpv6() {
             return;
         }
         // An aggregate can name any source.
@@ -403,19 +406,6 @@ impl<A: Air, N: Netif> Driver<A, N> {
         self.talking.push((packet.src, now));
     }
 
-    /// The peers that unicast waits for, one entry for each frame here and
-    /// each packet in the node.
-    fn waiting(&self) -> impl Iterator<Item = MacAddr> {
-        self.unicast
-            .iter()
-            .map(|(_, f)| f.to)
-            .chain(self.node.waiting())
-    }
-
-    fn backlog(&self) -> usize {
-        self.node.backlog() + self.unicast.len()
-    }
-
     /// Whether to read the host's next packet. Not while as many as the
     /// node queues wait already, as legacy stopped reading `awdl0` while it
     /// held a frame: the host's queue holds them meanwhile, and drops the newest
@@ -426,10 +416,10 @@ impl<A: Air, N: Netif> Driver<A, N> {
     /// somebody else talks to us, whose answers may be stuck behind packets
     /// for that one (OWLY-4).
     fn takes_outbound(&self) -> bool {
-        if self.backlog() < UNICAST_QUEUE {
+        if self.node.backlog() + self.unicast.len() < UNICAST_QUEUE {
             return true;
         }
-        let Some(most) = longest(self.waiting()) else {
+        let Some(most) = self.node.longest(&self.unicast) else {
             return true;
         };
         let now = self.now();
@@ -440,26 +430,13 @@ impl<A: Air, N: Netif> Driver<A, N> {
                 .any(|(mac, at)| *mac != most && now.since(*at) <= TALKING_US)
     }
 
-    /// Hands the node a packet of the host's. When too many wait already,
-    /// the peer that has the most loses its newest (OWLY-4).
+    /// Hands the node a packet of the host's, if there's room for it. The node
+    /// doesn't know of the frames that wait here.
     fn outbound(&mut self, packet: Ipv6Packet) {
-        if self.backlog() >= UNICAST_LIMIT && self.node.peer(packet.dst).is_some() {
-            let most = longest(self.waiting().chain([packet.dst]));
-            if most == Some(packet.dst) {
-                self.tx.crowded += 1;
-                return;
-            }
-            // The node's are newer than the ones the radio had no room for.
-            if let Some(peer) = most
-                && !self.node.drop_newest(peer)
-                && let Some(at) = self.unicast.iter().rposition(|(_, f)| f.to == peer)
-            {
-                self.unicast.remove(at);
-                self.tx.crowded += 1;
-            }
+        if self.node.make_room(packet.dst, &mut self.unicast) {
+            let now = self.now();
+            self.handle(Input::Outbound { now, packet });
         }
-        let now = self.now();
-        self.handle(Input::Outbound { now, packet });
     }
 
     fn publish_peers(&self) {
@@ -494,7 +471,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
             s.rx_malformed,
             s.delivered,
             s.dropped_no_peer,
-            s.dropped_queue_full + self.tx.crowded,
+            s.dropped_queue_full,
             s.dropped_expired,
             s.syn_held,
             s.syn_released,

@@ -431,7 +431,6 @@ fn a_full_queue_takes_from_the_peer_with_the_most() {
         n.handle(Input::Outbound { now: t, packet }).for_each(drop);
     };
     assert!(!n.shares_slot(PHONE) && !n.shares_slot(OTHER));
-    let count = |n: &Node, mac| n.waiting().filter(|to| *to == mac).count();
     for i in 0..UNICAST_LIMIT + 50 {
         send(&mut n, PHONE, i);
     }
@@ -442,8 +441,8 @@ fn a_full_queue_takes_from_the_peer_with_the_most() {
         send(&mut n, OTHER, i);
         assert_eq!(n.backlog(), UNICAST_LIMIT);
     }
-    assert_eq!(count(&n, OTHER), UNICAST_LIMIT / 2);
-    assert_eq!(count(&n, PHONE), UNICAST_LIMIT / 2);
+    assert_eq!(n.backlog_for(OTHER), UNICAST_LIMIT / 2);
+    assert_eq!(n.backlog_for(PHONE), UNICAST_LIMIT / 2);
     assert_eq!(n.stats().dropped_queue_full, dropped + UNICAST_LIMIT as u64);
 }
 

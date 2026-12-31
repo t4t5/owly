@@ -112,6 +112,31 @@ impl Ipv6Packet {
         Ipv6Packet { dst, src, data }
     }
 
+    /// Whether this is ICMPv6, right behind the IPv6 header or behind
+    /// extension headers.
+    pub fn is_icmpv6(&self) -> bool {
+        const HOP_BY_HOP: u8 = 0;
+        const ROUTING: u8 = 43;
+        const FRAGMENT: u8 = 44;
+        const DESTINATION: u8 = 60;
+        if addrs(&self.data).is_none() {
+            return false;
+        }
+        let (mut next, mut at) = (self.data[6], HEADER_LEN);
+        while matches!(next, HOP_BY_HOP | ROUTING | FRAGMENT | DESTINATION) {
+            let Some(&[after, len]) = self.data.get(at..at + 2) else {
+                return false;
+            };
+            // A fragment header has no length, but a reserved byte.
+            at += match next {
+                FRAGMENT => 8,
+                _ => (len as usize + 1) * 8,
+            };
+            next = after;
+        }
+        next == ICMPV6
+    }
+
     /// Whether this is an ICMPv6 echo reply with identifier `id`.
     pub fn is_echo_reply(&self, id: u16) -> bool {
         upper(&self.data, ICMPV6)
@@ -163,6 +188,37 @@ fn checksum(src: Ipv6Addr, dst: Ipv6Addr, next: u8, message: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icmpv6_is_found_behind_extension_headers() {
+        let ping = Ipv6Packet::echo_request(US, PHONE, 1, 1, b"ping");
+        assert!(ping.is_icmpv6());
+        assert!(!tcp(0x10, b"data").is_icmpv6());
+        // Hop-by-hop options of 16 bytes, destination options of 8, and a
+        // fragment header, whose second byte isn't a length.
+        let mut behind = ping.clone();
+        let mut headers = alloc::vec![60, 1];
+        headers.extend_from_slice(&[0; 14]);
+        headers.extend_from_slice(&[44, 0, 0, 0, 0, 0, 0, 0]);
+        headers.extend_from_slice(&[ICMPV6, 9, 0, 0, 0, 0, 0, 0]);
+        behind.data[6] = 0;
+        behind.data.splice(HEADER_LEN..HEADER_LEN, headers);
+        assert!(behind.is_icmpv6());
+        // Cut short, or pointing past the end.
+        for len in 0..HEADER_LEN + 26 {
+            let data = behind.data[..len].to_vec();
+            assert!(
+                !Ipv6Packet {
+                    data,
+                    ..behind.clone()
+                }
+                .is_icmpv6(),
+                "{len}"
+            );
+        }
+        behind.data[HEADER_LEN + 1] = 255;
+        assert!(!behind.is_icmpv6());
+    }
 
     const US: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x01]);
     const PHONE: MacAddr = MacAddr([0x86, 0x08, 0x04, 0x8a, 0x2b, 0xf4]);
