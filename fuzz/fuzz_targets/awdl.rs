@@ -35,7 +35,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(frame::Received::Action { tlvs, .. }) = frame::parse(bytes) {
             let _ = Advert::parse(tlvs);
         }
-        if let Ok(frame::Received::Data { header, amsdu, body }) = frame::parse(bytes) {
+        if let Ok(frame::Received::Data { header, amsdu, body, .. }) = frame::parse(bytes) {
             let _ = frame::msdus(&header, amsdu, body);
         }
         now = now.plus(250_000);
