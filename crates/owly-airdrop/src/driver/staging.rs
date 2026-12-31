@@ -107,7 +107,12 @@ impl Staging {
                     Err(e) => {
                         // The sender hears that it failed, and may try again.
                         for (to, name) in moved.iter().zip(&top) {
-                            let _ = std::fs::rename(to, staging.join(name));
+                            if let Err(e) = std::fs::rename(to, staging.join(name)) {
+                                tracing::warn!(
+                                    "a file of a failed upload stays at {}: {e}",
+                                    to.display()
+                                );
+                            }
                         }
                         return Err(e);
                     }

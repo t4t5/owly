@@ -302,7 +302,8 @@ impl Rules {
 /// that would get too long for a file loses the end of its stem.
 pub fn collision_name(name: &str, n: u32) -> String {
     let (stem, extension) = match name.rfind('.') {
-        // Something longer than that isn't an extension.
+        // What comes after the last dot of a long name may be most of it. More
+        // than half of the room isn't an extension, and the stem needs some.
         Some(dot) if dot > 0 && name.len() - dot < MAX_COMPONENT / 2 => name.split_at(dot),
         _ => (name, ""),
     };
