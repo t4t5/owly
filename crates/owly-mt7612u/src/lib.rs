@@ -52,9 +52,7 @@
 //! An app asks the system's `UsbManager` for the dongle, and
 //! [`nusb::Device::from_fd`] takes a copy of its connection's file descriptor.
 //!
-//! A phone's own port may not do for the dongle. Plugged straight into a
-//! Solana Seeker it started once or twice, and then its transfers failed as
-//! long as the radio was on. Behind a powered hub none did.
+//! A phone's own port may not do for the dongle. Try a powered hub then.
 //!
 //! # Example
 //!
