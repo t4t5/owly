@@ -12,11 +12,12 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::channel::{Channel, Sequence};
+use crate::channel::{Channel, SLOTS, Sequence};
 use crate::election::{Election, Ranking};
 use crate::frame::{self, Frame, Received};
 use crate::ip::Ipv6Packet;
 use crate::peer::{Peer, PeerInfo};
+use crate::queue::{Addressed, Queue};
 use crate::rate::TxRate;
 use crate::sync::{Clock, MULTICAST_GUARD_US, SLOT_US, UNICAST_GUARD_US};
 use crate::tlv::{self, Advert, HtCapabilities, Own};
@@ -188,10 +189,13 @@ const ECHO_PAYLOAD: &[u8] = b"owly";
 const PACKET_EXPIRY_US: u64 = 2_000_000;
 /// A held SYN waits this long for its peer to turn valid.
 const SYN_HOLD_US: u64 = 2_000_000;
-/// Unicast packets waiting for their peer's slot at most. Beyond it the
-/// oldest is dropped, so a host should stop handing in packets while
-/// [`Node::backlog`] is this long, as legacy stopped reading `awdl0`.
+/// A host should stop handing in packets while [`Node::backlog`] is this long,
+/// as legacy stopped reading `awdl0`, unless the next may be for another peer
+/// than most of those (OWLY-4).
 pub const UNICAST_QUEUE: usize = 128;
+/// Unicast packets waiting for their peer's slot at most. Beyond it the peer
+/// with the most waiting loses its newest.
+pub const UNICAST_LIMIT: usize = 512;
 /// Multicast packets waiting at most, as many as legacy kept.
 const MULTICAST_QUEUE: usize = 16;
 const HELD_SYNS: usize = 128;
@@ -215,6 +219,12 @@ struct Queued {
     at: Time,
 }
 
+impl Addressed for Queued {
+    fn to(&self) -> MacAddr {
+        self.packet.dst
+    }
+}
+
 /// An AWDL node.
 pub struct Node {
     cfg: Config,
@@ -222,7 +232,7 @@ pub struct Node {
     election: Election,
     sequence: Sequence,
     peers: BTreeMap<MacAddr, Peer>,
-    unicast: VecDeque<Queued>,
+    unicast: Queue<Queued>,
     multicast: VecDeque<Queued>,
     held: VecDeque<Queued>,
     seq: u16,
@@ -253,7 +263,7 @@ impl Node {
             clock,
             cfg,
             peers: BTreeMap::new(),
-            unicast: VecDeque::new(),
+            unicast: Queue::default(),
             multicast: VecDeque::new(),
             held: VecDeque::new(),
             seq: 0,
@@ -333,9 +343,51 @@ impl Node {
         self.peers.get(&to).map(|p| self.unicast_wait(p, now))
     }
 
+    /// Whether `to` is a peer that's on our channel in any slot, so that what
+    /// waits for it can go at some time.
+    pub fn shares_slot(&self, to: MacAddr) -> bool {
+        let sequence = self.peers.get(&to).and_then(|p| p.sequence);
+        sequence.is_some_and(|theirs| {
+            (0..SLOTS).any(|slot| {
+                let own = self.own_channel(slot);
+                own != 0 && own == theirs.channel(slot)
+            })
+        })
+    }
+
     /// Unicast packets waiting for their peer's slot (see [`UNICAST_QUEUE`]).
     pub fn backlog(&self) -> usize {
         self.unicast.len()
+    }
+
+    /// How many of them are for `to`.
+    pub fn backlog_for(&self, to: MacAddr) -> usize {
+        self.unicast.count(to)
+    }
+
+    /// The peer that the most packets wait for, `held` among them: those the
+    /// radio had no room for.
+    #[cfg(feature = "driver")]
+    pub(crate) fn longest<T: Addressed>(&self, held: &Queue<T>) -> Option<MacAddr> {
+        self.unicast.longest(held).map(|(to, _)| to)
+    }
+
+    /// Makes room for a packet to `to` when [`UNICAST_LIMIT`] wait already,
+    /// `held` among them: the peer with the most loses its newest (OWLY-4).
+    /// False when that's the packet itself.
+    pub(crate) fn make_room<T: Addressed>(&mut self, to: MacAddr, held: &mut Queue<T>) -> bool {
+        if self.unicast.len() + held.len() < UNICAST_LIMIT || !self.peers.contains_key(&to) {
+            return true;
+        }
+        self.stats.dropped_queue_full += 1;
+        let own = self.unicast.count(to) + held.count(to) + 1;
+        match self.unicast.longest(held) {
+            // The node's are newer than those the radio had no room for.
+            Some((most, n)) if most != to && n >= own => {
+                self.unicast.drop_newest(most) || held.drop_newest(most)
+            }
+            _ => false,
+        }
     }
 
     /// While the radio shares its channel and the sync master's sequence has
@@ -541,24 +593,17 @@ impl Node {
             out.push(Action::Deliver(packet));
             return;
         }
-        let queue = if packet.dst.is_multicast() {
+        if packet.dst.is_multicast() {
             if self.multicast.len() == MULTICAST_QUEUE {
                 self.multicast.pop_front();
                 self.stats.dropped_queue_full += 1;
             }
-            &mut self.multicast
-        } else {
-            if !self.peers.contains_key(&packet.dst) {
-                self.stats.dropped_no_peer += 1;
-                return;
-            }
-            if self.unicast.len() == UNICAST_QUEUE {
-                self.unicast.pop_front();
-                self.stats.dropped_queue_full += 1;
-            }
-            &mut self.unicast
-        };
-        queue.push_back(Queued { packet, at: now });
+            self.multicast.push_back(Queued { packet, at: now });
+        } else if !self.peers.contains_key(&packet.dst) {
+            self.stats.dropped_no_peer += 1;
+        } else if self.make_room(packet.dst, &mut Queue::<Queued>::default()) {
+            self.unicast.push_back(Queued { packet, at: now });
+        }
     }
 
     fn service(&mut self, now: Time, out: &mut Vec<Action>) {
@@ -798,8 +843,8 @@ impl Node {
         if self.unicast.is_empty() {
             return;
         }
-        let mut waiting: VecDeque<Queued> = VecDeque::new();
-        let mut items: VecDeque<Queued> = core::mem::take(&mut self.unicast);
+        let mut waiting = Queue::default();
+        let mut items = self.unicast.take();
         let mut blocked: Vec<MacAddr> = Vec::new();
         while let Some(q) = items.pop_front() {
             let dst = q.packet.dst;
@@ -874,13 +919,8 @@ impl Node {
         if !self.multicast.is_empty() {
             t = t.min(now.plus(self.multicast_wait(now).max(1)));
         }
-        let mut seen: Vec<MacAddr> = Vec::new();
-        for q in &self.unicast {
-            if seen.contains(&q.packet.dst) {
-                continue;
-            }
-            seen.push(q.packet.dst);
-            if let Some(p) = self.peers.get(&q.packet.dst) {
+        for to in self.unicast.peers() {
+            if let Some(p) = self.peers.get(&to) {
                 t = t.min(now.plus(self.unicast_wait(p, now).max(1)));
             }
         }

@@ -39,6 +39,7 @@ pub mod frame;
 pub mod ip;
 mod node;
 pub mod peer;
+mod queue;
 pub mod rate;
 pub mod sync;
 pub mod tlv;
@@ -51,7 +52,8 @@ pub use channel::{Channel, Sequence};
 pub use frame::Frame;
 pub use ip::Ipv6Packet;
 pub use node::{
-    Action, Config, Input, MAX_PEERS, Node, Presence, RadioConstraints, Stats, UNICAST_QUEUE,
+    Action, Config, Input, MAX_PEERS, Node, Presence, RadioConstraints, Stats, UNICAST_LIMIT,
+    UNICAST_QUEUE,
 };
 pub use peer::PeerInfo;
 pub use rate::TxRate;

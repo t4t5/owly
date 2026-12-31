@@ -22,6 +22,7 @@ use std::vec::Vec;
 use tokio::sync::watch;
 
 use crate::frame::Frame;
+use crate::queue::{Addressed, Queue};
 use crate::{Action, Config, Input, Ipv6Packet, MacAddr, Node, PeerInfo, Time, UNICAST_QUEUE};
 
 /// Unicast the radio couldn't take is kept for its peer's next slot, as
@@ -36,6 +37,8 @@ const RETRY_US: u64 = 100_000;
 /// How soon to try again once the radio's queue was full.
 const RETRY_PAUSE: Duration = Duration::from_micros(500);
 const STATS_EVERY: Duration = Duration::from_secs(10);
+/// How long after its last packet a peer still counts as talking to us.
+const TALKING_US: u64 = 2_000_000;
 
 /// A frame heard on the air.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,8 +139,9 @@ where
                 netif,
                 peers,
                 stopped,
-                unicast: VecDeque::new(),
+                unicast: Queue::default(),
                 multicast: VecDeque::new(),
+                talking: Vec::new(),
                 full: false,
                 overlap: None,
                 tx: TxStats::default(),
@@ -202,6 +206,12 @@ struct TxStats {
     dropped: u64,
 }
 
+impl Addressed for (Time, Frame) {
+    fn to(&self) -> MacAddr {
+        self.1.to
+    }
+}
+
 struct Driver<A, N> {
     node: Node,
     epoch: Instant,
@@ -210,8 +220,10 @@ struct Driver<A, N> {
     peers: watch::Sender<Vec<PeerInfo>>,
     stopped: watch::Receiver<bool>,
     /// Data frames the radio had no room for, with when the node sent them.
-    unicast: VecDeque<(Time, Frame)>,
+    unicast: Queue<(Time, Frame)>,
     multicast: VecDeque<(Time, Frame)>,
+    /// Peers that sent us something other than ICMPv6, and when last.
+    talking: Vec<(MacAddr, Time)>,
     /// The radio's queue was full at the last try.
     full: bool,
     /// The no-overlap last logged.
@@ -246,7 +258,10 @@ impl<A: Air, N: Netif> Driver<A, N> {
                     self.netif.peer_down(m);
                     self.publish_peers();
                 }
-                Action::Deliver(p) => self.netif.deliver(p),
+                Action::Deliver(p) => {
+                    self.note_talking(&p);
+                    self.netif.deliver(p);
+                }
             }
         }
         self.log_overlap();
@@ -302,20 +317,26 @@ impl<A: Air, N: Netif> Driver<A, N> {
             }
             return;
         }
-        let queue = if frame.to.is_multicast() {
-            &mut self.multicast
-        } else {
-            &mut self.unicast
+        let group = frame.to.is_multicast();
+        // In order behind those already waiting.
+        let behind = match group {
+            true => !self.multicast.is_empty(),
+            false => !self.unicast.is_empty(),
         };
-        if !queue.is_empty() {
-            // In order behind those already waiting.
-            queue.push_back((at, frame));
-            return;
-        }
-        if let Err(frame) = self.air.send(frame) {
-            self.full = true;
-            self.tx.again += 1;
-            queue.push_back((at, frame));
+        let frame = match behind {
+            true => frame,
+            false => match self.air.send(frame) {
+                Ok(()) => return,
+                Err(frame) => {
+                    self.full = true;
+                    self.tx.again += 1;
+                    frame
+                }
+            },
+        };
+        match group {
+            true => self.multicast.push_back((at, frame)),
+            false => self.unicast.push_back((at, frame)),
         }
     }
 
@@ -338,8 +359,7 @@ impl<A: Air, N: Netif> Driver<A, N> {
             }
         }
         // Unicast waits for its peer's next slot, in order for each peer.
-        let mut kept = VecDeque::new();
-        while let Some((at, frame)) = self.unicast.pop_front() {
+        for (at, frame) in self.unicast.take() {
             match self.node.send_wait(frame.to, now) {
                 None => self.tx.dropped += 1,
                 Some(_) if now.since(at) > UNICAST_HOLD_US => self.tx.dropped += 1,
@@ -347,13 +367,12 @@ impl<A: Air, N: Netif> Driver<A, N> {
                     if let Err(frame) = self.air.send(frame) {
                         self.full = true;
                         self.tx.again += 1;
-                        kept.push_back((at, frame));
+                        self.unicast.push_back((at, frame));
                     }
                 }
-                Some(_) => kept.push_back((at, frame)),
+                Some(_) => self.unicast.push_back((at, frame)),
             }
         }
-        self.unicast = kept;
     }
 
     /// When to try the frames waiting again, if any are.
@@ -365,18 +384,59 @@ impl<A: Air, N: Netif> Driver<A, N> {
         // A peer that's gone (no wait) has its frames dropped at once.
         let wait = self
             .unicast
-            .iter()
-            .map(|(_, f)| self.node.send_wait(f.to, now).unwrap_or(0))
+            .peers()
+            .map(|to| self.node.send_wait(to, now).unwrap_or(0))
             .min()?;
         Some(self.instant(now.plus(wait.max(1))))
+    }
+
+    /// Remembers who talks to us. An echo request doesn't count: anybody may
+    /// send those all day, and losing an answer harms nobody.
+    fn note_talking(&mut self, packet: &Ipv6Packet) {
+        if packet.dst.is_multicast() || packet.is_icmpv6() {
+            return;
+        }
+        // An aggregate can name any source.
+        if self.node.peer(packet.src).is_none() {
+            return;
+        }
+        let now = self.now();
+        self.talking
+            .retain(|(mac, at)| *mac != packet.src && now.since(*at) <= TALKING_US);
+        self.talking.push((packet.src, now));
     }
 
     /// Whether to read the host's next packet. Not while as many as the
     /// node queues wait already, as legacy stopped reading `awdl0` while it
     /// held a frame: the host's queue holds them meanwhile, and drops the newest
     /// when full rather than the node dropping its oldest.
+    ///
+    /// But the host's queue holds packets for all peers. So we read on when
+    /// the peer that most of ours wait for shares no slot with us, or when
+    /// somebody else talks to us, whose answers may be stuck behind packets
+    /// for that one (OWLY-4).
     fn takes_outbound(&self) -> bool {
-        self.node.backlog() + self.unicast.len() < UNICAST_QUEUE
+        if self.node.backlog() + self.unicast.len() < UNICAST_QUEUE {
+            return true;
+        }
+        let Some(most) = self.node.longest(&self.unicast) else {
+            return true;
+        };
+        let now = self.now();
+        !self.node.shares_slot(most)
+            || self
+                .talking
+                .iter()
+                .any(|(mac, at)| *mac != most && now.since(*at) <= TALKING_US)
+    }
+
+    /// Hands the node a packet of the host's, if there's room for it. The node
+    /// doesn't know of the frames that wait here.
+    fn outbound(&mut self, packet: Ipv6Packet) {
+        if self.node.make_room(packet.dst, &mut self.unicast) {
+            let now = self.now();
+            self.handle(Input::Outbound { now, packet });
+        }
     }
 
     fn publish_peers(&self) {
@@ -444,10 +504,7 @@ async fn run<A: Air, N: Netif>(mut d: Driver<A, N>) -> Result<(), String> {
                 Err(e) => return Err(e.to_string()),
             },
             r = d.netif.recv(), if d.takes_outbound() => match r {
-                Ok(packet) => {
-                    let now = d.now();
-                    d.handle(Input::Outbound { now, packet });
-                }
+                Ok(packet) => d.outbound(packet),
                 Err(e) => return Err(e.to_string()),
             },
             _ = tokio::time::sleep_until(wake) => {
