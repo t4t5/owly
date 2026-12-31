@@ -3,9 +3,8 @@
 //!
 //! [`Mt7612u`] is an [`Air`]: it keeps the chip on one of AWDL's social
 //! channels (AWDL-11), sends the node's frames and hands over those of its
-//! peers. It needs neither a kernel driver for the chip nor root. It compiles
-//! for Linux, Windows, macOS and Android, and has been run on all of them but
-//! Android.
+//! peers. It needs neither a kernel driver for the chip nor root. It has been
+//! run on Linux, Windows, macOS and Android.
 //!
 //! It's a port of what AWDL needs of the Linux driver, mt76x2u. That one
 //! should hear further: on a quiet channel it raises the gain for receiving.
@@ -47,6 +46,15 @@
 //! ```
 //!
 //! What other systems ask for is in [nusb's documentation](nusb#platform-support).
+//!
+//! # The dongle on Android
+//!
+//! An app asks the system's `UsbManager` for the dongle, and
+//! [`nusb::Device::from_fd`] takes a copy of its connection's file descriptor.
+//!
+//! A phone's own port may not do for the dongle. Plugged straight into a
+//! Solana Seeker it started once or twice, and then its transfers failed as
+//! long as the radio was on. Behind a powered hub none did.
 //!
 //! # Example
 //!
