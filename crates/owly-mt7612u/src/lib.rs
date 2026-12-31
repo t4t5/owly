@@ -4,12 +4,13 @@
 //! [`Mt7612u`] is an [`Air`]: it keeps the chip on one of AWDL's social
 //! channels (AWDL-11), sends the node's frames and hands over those of its
 //! peers. It needs neither a kernel driver for the chip nor root. It compiles
-//! for Linux, Windows, macOS and Android, and has only been run on Linux so
-//! far.
+//! for Linux, Windows, macOS and Android, and has been run on all of them but
+//! Android.
 //!
 //! It's a port of what AWDL needs of the Linux driver, mt76x2u. That one
-//! should reach further: it keeps correcting the power it sends with, and on a
-//! quiet channel it raises the gain for receiving.
+//! should hear further: on a quiet channel it raises the gain for receiving.
+//! How far this one is heard depends on [`Options::max_power_dbm`], whose
+//! default is low on channel 149.
 //!
 //! The node on top has the channel to itself ([`Presence::Fixed`], AWDL-12).
 //! Two of its settings make it several times as fast, and neither is on by
@@ -138,15 +139,19 @@ pub struct Options {
     pub addr: MacAddr,
     /// The most power to send with, in dBm, from both antennas together and
     /// not counting what they add. The chip uses less where its board isn't
-    /// made for as much. With a board that has it measure its power, it
-    /// probably uses 4 dB less than this as well: the kernel's driver starts
-    /// that low and corrects it from there, which this one doesn't do yet.
+    /// made for as much. With a board that has it measure its power, it can be
+    /// 1 or 2 dB more: the kernel's driver keeps correcting that, which this
+    /// one doesn't.
     ///
     /// The default suits a client in the US, the EU and Japan alike, with two
     /// exceptions no power changes: channel 149 isn't open to Wi-Fi in Japan,
     /// and channel 44 is only for indoors in the EU. It's 15 dBm, but only 9
-    /// on channel 149, where the EU has a stricter limit. Where more is
-    /// allowed, it's for the caller to set.
+    /// on channel 149, where the EU has a stricter limit.
+    ///
+    /// Where more is allowed, set more. Apple's devices drop a peer that they
+    /// hear at less than about -65 dBm for 13 seconds, also in the middle of
+    /// an upload, which then fails. A MacBook that heard 20 dBm at -54 heard
+    /// 9 dBm at -63 to -66.
     pub max_power_dbm: u8,
 }
 

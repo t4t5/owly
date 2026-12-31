@@ -101,8 +101,9 @@ impl<U: Usb> Chip<U> {
         if eeprom.measures_power() {
             // The kernel starts 4 dB low (-8 in half decibels, in six bits),
             // then has the MCU measure frames as they go out, once a second,
-            // and correct this by what it finds. That isn't ported, so the
-            // power probably stays 4 dB below what was asked for.
+            // and correct this by what it finds. That isn't ported: it takes
+            // the MCU 60 ms each time, and on a dongle here it ended up 0.5 to
+            // 2.5 dB below the start, where a MacBook heard it 1 or 2 dB less.
             self.set_field(TX_ALC_CFG_1, TX_ALC_TEMP_COMP, 0x38)?;
             self.set_field(TX_ALC_CFG_2, TX_ALC_TEMP_COMP, 0x38)?;
             let external_pa = u32::from(eeprom.external_pa(channel));
