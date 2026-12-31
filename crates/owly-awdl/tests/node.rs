@@ -631,6 +631,30 @@ fn nothing_waits_for_a_frame_that_cannot_be_read() {
 
 // spec: OWLY-3
 #[test]
+fn what_a_forgotten_peers_session_holds_goes_on() {
+    let mut cfg = node(6, Presence::Fixed).config().clone();
+    cfg.accept_addba = true;
+    cfg.max_peers = 1;
+    let mut n = Node::new(cfg, START);
+    let now = meet(&mut n, &seq(PHONE_SEQ)).plus(200_000);
+    let mut req = Vec::new();
+    frame::put_header(&mut req, frame::fc::ACTION, US, PHONE, 3);
+    req.extend_from_slice(&[3, 0, 9, 0x02, 0x10, 0, 0, 0x40, 0x06]);
+    feed(&mut n, now, &req);
+    assert_eq!(delivered(&feed(&mut n, now, &numbered(101, 0))), []);
+    // Another peer takes its place while frame 100 is missing.
+    let other = MacAddr([0x02, 0xff, 0, 0, 0, 1]);
+    let hello = frame_from(other, subtype::MIF, &seq(PHONE_SEQ), 400, 64);
+    let actions = feed(&mut n, now, &hello);
+    assert_eq!(delivered(&actions), [101]);
+    let gone = |a: &Action| matches!(a, Action::PeerDown(PHONE));
+    let last = |a: &Action| matches!(a, Action::Deliver(_));
+    assert!(actions.iter().position(last) < actions.iter().position(gone));
+    assert!(n.peer(PHONE).is_none());
+}
+
+// spec: OWLY-3
+#[test]
 fn a_session_lets_go_when_the_phone_says_so() {
     // A Block Ack Request from frame 102 on.
     let (mut n, now) = in_a_session();

@@ -464,7 +464,7 @@ impl Node {
             return;
         };
         if !known && self.peers.len() >= self.cfg.max_peers.max(1) {
-            self.evict_stalest(out);
+            self.evict_stalest(now, out);
         }
         self.stats.rx_action += 1;
         let ours = self.election.sync == src;
@@ -742,30 +742,42 @@ impl Node {
 
     /// Drops the peer heard from longest ago. The election runs without it
     /// at the next tick, as for one that timed out.
-    fn evict_stalest(&mut self, out: &mut Vec<Action>) {
+    fn evict_stalest(&mut self, now: Time, out: &mut Vec<Action>) {
         let Some(stalest) = self.peers.values().min_by_key(|p| p.last_seen) else {
             return;
         };
-        let (mac, valid) = (stalest.mac, stalest.valid);
-        self.peers.remove(&mac);
+        let mac = stalest.mac;
+        self.remove_peer(now, mac, out);
         self.stats.peers_evicted += 1;
+    }
+
+    /// Forgets a peer. What its sessions still hold came before that, and
+    /// goes on first.
+    fn remove_peer(&mut self, now: Time, mac: MacAddr, out: &mut Vec<Action>) {
+        let Some(p) = self.peers.get_mut(&mac) else {
+            return;
+        };
+        let valid = p.valid;
+        let mut packets = Vec::new();
+        for s in p.sessions.values_mut() {
+            s.end(&mut packets);
+        }
+        self.hand_on(now, mac, packets, out);
+        self.peers.remove(&mac);
         if valid {
             out.push(Action::PeerDown(mac));
         }
     }
 
     fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
-        let gone: Vec<(MacAddr, bool)> = self
+        let gone: Vec<MacAddr> = self
             .peers
             .values()
             .filter(|p| now.since(p.last_seen) > PEER_TIMEOUT_US)
-            .map(|p| (p.mac, p.valid))
+            .map(|p| p.mac)
             .collect();
-        for (mac, valid) in gone {
-            self.peers.remove(&mac);
-            if valid {
-                out.push(Action::PeerDown(mac));
-            }
+        for mac in gone {
+            self.remove_peer(now, mac, out);
         }
         // Packets for a peer that's gone never go, and would hold up the
         // host until they expired.

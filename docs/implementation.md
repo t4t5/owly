@@ -39,7 +39,7 @@ Accepting Block Ack (AWDL-15) only helps where the hardware answers A-MPDUs itse
 - the gap fills,
 - a frame past the window arrives, which moves the window,
 - a Block Ack Request says that the peer won't send the missing frames again, or
-- 20 ms have passed. In recordings of an iPhone a missing frame came again within 5 ms, or not before the phone had been away from the channel for a quarter of a second. mac80211 waits 100 ms.
+- 20 ms have passed. The node looks for such frames every 5 ms at most, so it can be 25. In recordings of an iPhone a missing frame came again within 5 ms, or not before the phone had been away from the channel for a quarter of a second. mac80211 waits 100 ms.
 
 A missing frame that comes after that is still handed on, where mac80211 drops it: TCP would have to wait until the phone sends it once more.
 

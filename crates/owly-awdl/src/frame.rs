@@ -75,7 +75,9 @@ const DELBA: u8 = 2;
 const DELBA_INITIATOR: u16 = 0x0800;
 /// The bit of a Block Ack Request about several TIDs, which has another
 /// layout.
-const BAR_MULTI_TID: u16 = 0x0002;
+const BAR_TYPE: u16 = 0x001e;
+const BAR_BASIC: u16 = 0;
+const BAR_COMPRESSED: u16 = 0x0004;
 
 /// The SNAP header AWDL data frames carry (AWDL-13).
 const LLC_SNAP: [u8; 8] = [0xaa, 0xaa, 0x03, OUI[0], OUI[1], OUI[2], 0x08, 0x00];
@@ -210,7 +212,8 @@ pub fn parse(bytes: &[u8]) -> Result<Received<'_>, Error> {
 
 fn block_ack_request(b: Bytes) -> Result<Received<'static>, Error> {
     let control = b.le16(16)?;
-    if control & BAR_MULTI_TID != 0 {
+    // Only these two have the TID and the starting number in this place.
+    if !matches!(control & BAR_TYPE, BAR_BASIC | BAR_COMPRESSED) {
         return Ok(Received::Other);
     }
     Ok(Received::BlockAckRequest {
@@ -236,7 +239,8 @@ fn action(header: Header, body: &[u8]) -> Result<Received<'_>, Error> {
         });
     }
     if b.u8(0)? == CATEGORY_BLOCK_ACK && b.u8(1)? == DELBA {
-        let params = b.le16(2)?;
+        let (params, _reason) = (b.le16(2)?, b.le16(4)?);
+        // The recipient's is about a session of ours, and we begin none.
         if params & DELBA_INITIATOR != 0 {
             let tid = (params >> 12) as u8;
             return Ok(Received::DelBa { header, tid });
@@ -663,6 +667,8 @@ mod tests {
         // From the side that took the data: about a session of ours, and we
         // begin none.
         assert_eq!(parse(&delba(6 << 12)), Ok(Received::Other));
+        // One without its reason isn't whole.
+        assert!(parse(&f[..f.len() - 1]).is_err());
 
         // As an iPhone sent it, but for the addresses: frame control,
         // duration, receiver, sender, control, start.
@@ -680,8 +686,17 @@ mod tests {
         for len in 2..bar.len() {
             assert_eq!(parse(&bar[..len]), Ok(Received::Other));
         }
-        bar[16] |= 0x02; // about several TIDs
-        assert_eq!(parse(&bar), Ok(Received::Other));
+        // Of the types, only Basic (0) and Compressed (2) look like that. The
+        // others are about several TIDs or groups.
+        for kind in 0..16 {
+            bar[16] = kind << 1;
+            let expected = if kind == 0 || kind == 2 {
+                request
+            } else {
+                Received::Other
+            };
+            assert_eq!(parse(&bar), Ok(expected), "type {kind}");
+        }
     }
 
     #[test]
