@@ -23,6 +23,8 @@ A Linux Wi-Fi card can't hop channels the way an Apple device does, so `owly-rad
 
 Accepting Block Ack (AWDL-15) only helps where the hardware answers A-MPDUs itself: `rx_ampdu` in `crates/owly-radio/drivers.toml` says which cards do.
 
+`owly-mt7612u` drives an MT7612U over USB itself, fixed to one channel. It stops a chip that still runs before it starts it, and never gives the dongle back to the kernel's driver, since either can leave the chip hanging until it's unplugged. It has at most six frames under way on an endpoint, so that they are on the air before their slot ends (AWDL-16). On 44 and 149 it listens 40 MHz wide, as the HT capabilities above offer.
+
 ## Workarounds
 
 **OWLY-1** (receiver, SHOULD) Owly's radio doesn't carry the receiver's records in the Service Response TLV, so the receiver announces in bursts (MDNS-7). The burst depends on the placement, so the radio layer chooses it, and it SHOULD be:
